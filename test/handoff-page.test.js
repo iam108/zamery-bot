@@ -161,8 +161,25 @@ for(const sameSource of [false,true])test('reopening a completed no-order handof
   first.node('org').listeners.change.call({value:'Saved A edited profile'});first.node('go').click();first.node('confirm-send').click();await pause();
   const sent=JSON.parse(first.calls.find(call=>call[1]==='/api/handoff')[2].body);assert.equal(sent.report_id,15);assert.match(first.node('delivery-title').textContent,/Передано/);
   const id=sameSource?15:16,h=harness({query:'?request_id=9&report_src=a&report_id='+id,prefill:unboundPrefill(),packet:unlinkedPacket(id),stored:Object.fromEntries(first.stored)});await pause();
-  if(sameSource){assert.match(h.node('delivery-title').textContent,/Передано/);assert.equal(h.node('org').value,'Saved A edited profile');h.node('go').click();h.node('confirm-send').click();await pause();assert.equal(h.postRequests(),0);}
+  if(sameSource){assert.equal(h.node('delivery').hidden,false);assert.match(h.node('delivery-title').textContent,/Передано/);assert.equal(h.node('org').value,'Saved A edited profile');h.node('go').click();h.node('confirm-send').click();await pause();assert.equal(h.postRequests(),0);}
   else{assert.equal(h.node('delivery').hidden,true);assert.equal(h.node('go').disabled,false);assert.equal(h.node('org').value,'ООО Пример');h.node('go').click();h.node('confirm-send').click();await pause();const body=JSON.parse(h.calls.find(call=>call[1]==='/api/handoff')[2].body);assert.equal(body.report_id,16);assert.equal(body.packet_signature,unlinkedPacket(16).signature);assert.notEqual(body.submit_id,sent.submit_id);}
+});
+for(const failSource of [false,true])test('reopening a completed unlinked handoff preserves its reviewed signature when document history finishes before '+(failSource?'a failed source fetch and retry':'the same source fetch'),async()=>{
+  const key='handoff-v2:staff:request-9',selected=unlinkedPacket(15);
+  const first=harness({query:'?request_id=9&report_src=a&report_id=15',prefill:unboundPrefill(),packet:selected});await pause();lawyer(first);first.node('go').click();first.node('confirm-send').click();await pause();
+  const original=JSON.parse(first.stored.get(key));delete original.completed.packetSignature;
+  let release,sourceRequests=0;
+  const h=harness({query:'?request_id=9&report_src=a&report_id=15',prefill:unboundPrefill(),packet:selected,stored:{[key]:JSON.stringify(original)},
+    packetFetch(url,n,response){sourceRequests++;if(sourceRequests===1)return new Promise((resolve,reject)=>{release=()=>failSource?reject(new Error('Saved report temporarily unavailable')):resolve(response(selected));});return response(selected);}});
+  await pause();assert.equal(typeof release,'function');release();await pause();
+  if(failSource){
+    assert.equal(h.node('packet-error').hidden,false);h.events.get('pagehide')();
+    const failed=JSON.parse(h.stored.get(key));assert.equal(failed.packetSignature,original.packetSignature);assert.equal(failed.completed.id,original.completed.id);
+    const reopened=harness({query:'?request_id=9&report_src=a&report_id=15',prefill:unboundPrefill(),packet:selected,stored:Object.fromEntries(h.stored)});await pause();assert.equal(reopened.node('delivery').hidden,false);assert.equal(reopened.postRequests(),0);
+    h.node('retry-load').click();await pause();assert.equal(h.node('packet-error').hidden,true);
+  }
+  assert.equal(h.node('delivery').hidden,false,'The completed status stays visible after reopening the exact reviewed report');assert.match(h.node('delivery-title').textContent,/Передано/);assert.equal(h.node('go').disabled,true);
+  const saved=JSON.parse(h.stored.get(key));assert.equal(saved.completed.id,original.completed.id);assert.equal(saved.packetSignature,original.packetSignature);assert.equal(saved.submitId,original.submitId);assert.equal(h.postRequests(),0);
 });
 test('a different no-order report never discards an unknown frozen pending body',async()=>{
   const first=harness({query:'?request_id=9&report_src=a&report_id=15',prefill:unboundPrefill(),packet:unlinkedPacket(15),post:()=>{throw new Error('Lost acknowledgement');}});await pause();lawyer(first);first.node('go').click();first.node('confirm-send').click();await pause();

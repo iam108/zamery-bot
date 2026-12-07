@@ -47,7 +47,7 @@ function handoffModel(supportedProfiles) {
       state.egrnOrder = cached.egrnOrder === true;
     }
     if (cached.pending && cached.pending.payload) state.pending = cached.pending;
-    if (cached.completed) state.completed = cached.completed;
+    if (cached.completed) state.completed = Object.assign({}, cached.completed, { packetSignature: cached.completed.packetSignature || cached.packetSignature || '' });
     return state;
   }
   function status(value) { return { ready: 'Соответствует', actions: 'Нужны действия', insufficient: 'Нужно уточнить', obstacle: 'Есть препятствия', completed: 'Отчёт готов', submitted: 'Отчёт готов', done: 'Отчёт готов' }[value] || text(value) || 'Итог не указан'; }
@@ -145,7 +145,10 @@ function handoffClient() {
   }
   function save() {
     if (readonly||S.hydrating) return;
-    var serialized=JSON.stringify({ version: 2, savedAt:Date.now(), fingerprint: M.fingerprint(S.source), packetSignature: S.packet && S.packet.signature || '', sourceContacts: S.sourceContacts, profile: S.profile, editedFields: S.editedFields, contacts: S.contacts, lawyer: S.lawyer, priority: S.priority, comment: S.comment, technicalDescriptionPayment: S.technicalDescriptionPayment, egrnOrder: S.egrnOrder, submitId: S.submitId, pending: S.pending, completed: S.completed, documents: extras && extras.snapshot() });
+    // Reopening may load an empty packet before its selected report. Background
+    // reads must keep the reviewed intent's signature while delivery is locked.
+    var packetSignature = S.completed && S.completed.packetSignature || S.pending && S.pending.payload && S.pending.payload.packet_signature || S.existingAssignment && S.existingAssignment.packetSignature || S.packet && S.packet.signature || '';
+    var serialized=JSON.stringify({ version: 2, savedAt:Date.now(), fingerprint: M.fingerprint(S.source), packetSignature: packetSignature, sourceContacts: S.sourceContacts, profile: S.profile, editedFields: S.editedFields, contacts: S.contacts, lawyer: S.lawyer, priority: S.priority, comment: S.comment, technicalDescriptionPayment: S.technicalDescriptionPayment, egrnOrder: S.egrnOrder, submitId: S.submitId, pending: S.pending, completed: S.completed, documents: extras && extras.snapshot() });
     try { sessionStorage.setItem(cacheKey,serialized); } catch (_) {}
     try{localStorage.setItem(cacheKey,serialized);}catch(_){}
     if (manual && isDraftId(manualDraft) && (Object.keys(S.editedFields).length || S.contacts.length || S.lawyer || S.comment || S.technicalDescriptionPayment || S.priority !== 'обычный' || manualQueue.length || manualFiles.length || S.pending || S.completed)) {
@@ -560,7 +563,7 @@ function handoffClient() {
     if(S.completed){
       var completedNotice=M.groupNotice(S.completed.groupNotice);
       if(!completedNotice||!completedNotice.retry||S.completed.canResumeNotice!==true)return;
-      S.existingAssignment={case_id:S.completed.id,lawyer_name:S.completed.name,delivery_complete:true,group_notice:completedNotice,can_resume:true,egrnNote:S.completed.egrnNote};S.completed=null;
+      S.existingAssignment={case_id:S.completed.id,lawyer_name:S.completed.name,delivery_complete:true,group_notice:completedNotice,can_resume:true,egrnNote:S.completed.egrnNote,packetSignature:S.completed.packetSignature};S.completed=null;
     }
     if (S.existingAssignment) {
       if (S.existingAssignment.can_resume !== true) return;
@@ -571,7 +574,7 @@ function handoffClient() {
         var resumed = checkedManualResult(await api('/api/handoff', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ resume_case_id: S.existingAssignment.case_id }) }),S.existingAssignment.case_id);
         if (resumed.delivery_complete) {
           var resumedNotice=M.groupNotice(resumed.group_notice);
-          S.completed = { id: resumed.id, name: S.existingAssignment.lawyer_name, warn: resumed.warn || '',egrnNote:S.existingAssignment.egrnNote||'',groupNotice:resumedNotice,canResumeNotice:!!(resumedNotice&&resumedNotice.retry) };
+          S.completed = { id: resumed.id, name: S.existingAssignment.lawyer_name, warn: resumed.warn || '',egrnNote:S.existingAssignment.egrnNote||'',groupNotice:resumedNotice,canResumeNotice:!!(resumedNotice&&resumedNotice.retry),packetSignature:S.existingAssignment.packetSignature||S.packet&&S.packet.signature||'' };
           S.existingAssignment = null;
           if(extras)extras.acceptHandoff(resumed.extra_documents_submit_id);
           save();
@@ -600,7 +603,7 @@ function handoffClient() {
       } else {
         var egrnNote = { attached: 'ЕГРН приложена.', waiting: 'Заказанная ЕГРН ещё ожидается; после получения бот доставит её отдельно.', none: 'Готовая выписка ЕГРН в комплекте отсутствует.' }[result.egrn_note] || (typeof result.egrn_note === 'string' ? result.egrn_note : '');
         var resultNotice=M.groupNotice(result.group_notice);
-        S.completed = { id: result.id, name: S.pending.name, warn: result.warn || '', egrnNote: egrnNote,groupNotice:resultNotice,canResumeNotice:!!(resultNotice&&resultNotice.retry) }; S.pending = null;
+        S.completed = { id: result.id, name: S.pending.name, warn: result.warn || '', egrnNote: egrnNote,groupNotice:resultNotice,canResumeNotice:!!(resultNotice&&resultNotice.retry),packetSignature:payload.packet_signature||'' }; S.pending = null;
         if(extras)extras.acceptHandoff(result.extra_documents_submit_id);
         save();
         try { if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred('success'); } catch (_) {}
