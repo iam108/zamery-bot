@@ -139,6 +139,9 @@ function setupAuth(app) {
   // Все API мини-приложения — только для сотрудников. Исключение: приём заявок из Google-формы (свой токен)
   app.use(['/api/order', '/api/audit', '/api/handoff', '/api/checklist', '/api/reports', '/api/requests', '/checklist/view'], function (req, res, next) {
     if (req.baseUrl === '/api/requests' && req.path === '/incoming') return next();
+    if (req.get('X-Workspace-Case') != null || /^Bearer /i.test(req.get('Authorization') || '')) {
+      return require('./workspace-checklist').authorize(req, res, next, pool).catch(next);
+    }
     return requireStaff(req, res, next);
   });
 }

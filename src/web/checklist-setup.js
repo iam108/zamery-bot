@@ -14,7 +14,7 @@ function caseNumber(value) {
 }
 
 function createChecklistSetupService({ pool, counts }) {
-  async function resolve(caseId, actorId, choices) {
+  async function resolve(caseId, actorId, choices, workspace) {
     const id = caseNumber(caseId), explicit = choices !== undefined;
     const connection = await pool.connect();
     let transaction = false;
@@ -24,7 +24,7 @@ function createChecklistSetupService({ pool, counts }) {
       const client = (await connection.query('SELECT * FROM cases WHERE id=$1 FOR UPDATE', [id])).rows[0];
       const staff = (await connection.query('SELECT * FROM staff WHERE tg_id=$1', [actorId])).rows[0];
       if (!client) fail(404, 'CHECKLIST_CASE_NOT_FOUND', 'Клиент не найден.');
-      if (!canAccessCase(staff, actorId, client)) fail(403, 'CASE_FORBIDDEN', 'Этот клиент недоступен вашему аккаунту.');
+      if (!canAccessCase(staff, actorId, client) || (workspace && !await workspace.allowed(connection))) fail(403, 'CASE_FORBIDDEN', 'Этот клиент недоступен вашему аккаунту.');
       if (checklistExists(client.checklist_key)) {
         if (explicit) fail(409, 'CHECKLIST_ALREADY_CONFIGURED', 'Чек-лист уже выбран. Откройте его заново.');
         await connection.query('COMMIT'); transaction = false; return client;
@@ -65,8 +65,8 @@ function createChecklistSetupService({ pool, counts }) {
     } finally { connection.release(); }
   }
   return {
-    prepare: (caseId, actorId) => resolve(caseId, actorId),
-    initialize: (caseId, actorId, choices) => resolve(caseId, actorId, choices)
+    prepare: (caseId, actorId, workspace) => resolve(caseId, actorId, undefined, workspace),
+    initialize: resolve
   };
 }
 
@@ -84,7 +84,7 @@ function setupClient() {
       const response = await fetch('/checklist/view?case_id=' + encodeURIComponent(body.case_id) + '&setup=1', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       let result;
       try { result = await response.json(); } catch (_) { throw new Error('Не удалось подтвердить сохранение. Попробуйте ещё раз.'); }
-      if (response.ok && result.ok || result.code === 'CHECKLIST_ALREADY_CONFIGURED') { location.reload(); return; }
+      if (response.ok && result.ok || result.code === 'CHECKLIST_ALREADY_CONFIGURED') { if (window.lrsReload) window.lrsReload(false); else location.reload(); return; }
       throw new Error(result.error || 'Не удалось открыть чек-лист. Попробуйте ещё раз.');
     } catch (error) { status.textContent = error.message || 'Нет связи. Попробуйте ещё раз.'; button.disabled = false; }
   });
@@ -142,7 +142,7 @@ function clientActions(actorId) {
   if (restore) restore.onclick = () => ask('restore_client');
   retry.onclick = () => ask(pending?.action);
   cancel.onclick = () => { if (busy) return; panel.hidden = true; selected = ''; if (pending) status.textContent = 'Результат предыдущего действия пока не подтверждён. Можно проверить его позже.'; };
-  refresh.onclick = () => { if (busy) return; remember(null); location.reload(); };
+  refresh.onclick = () => { if (busy) return; remember(null); if (window.lrsReload) window.lrsReload(false); else location.reload(); };
   confirm.onclick = async () => {
     if (busy || !actions.includes(selected)) return;
     if (!pending) {
@@ -169,7 +169,7 @@ function clientActions(actorId) {
       if (Number(result.case_id) !== caseId || !Number.isSafeInteger(result.revision) || result.revision !== pending.expectedRevision + 1 ||
         (pending.action === 'archive_client' ? nextStage !== 'Архив' : !['Сбор документов', 'Подано', 'Выездная проверка', 'Решение получено'].includes(nextStage)))
         throw new Error('Сервер не подтвердил изменение этого клиента. Проверьте результат ещё раз.');
-      remember(null); location.reload();
+      remember(null); if (window.lrsReload) window.lrsReload(nextStage === 'Архив'); else location.reload();
     } catch (error) {
       status.textContent = error.name === 'AbortError' ? 'Сервер не ответил. Проверьте это же действие ещё раз — повторного изменения не будет.' : error.message;
       confirm.textContent = 'Проверить результат'; cancel.textContent = 'Позже';
@@ -211,7 +211,7 @@ function historyPanel(client) {
     rows + '</ol></details>';
 }
 
-function setupPage(client, actorId) {
+function setupPage(client, actorId, desktop = false) {
   const labels = { region: 'Регион', kind: 'Тип объекта', service: 'Услуга' };
   const names = { 'МСК': 'Москва', 'МО': 'Московская область', 'СПб': 'Санкт-Петербург' };
   const stage = STAGES.includes(client.data?._stage) ? client.data._stage : 'Сбор документов';
@@ -228,8 +228,8 @@ function setupPage(client, actorId) {
   }).join('');
   const management = actionPanel(client) + historyPanel(client) +
     '<section class="case-section" id="rework-panel" aria-labelledby="rework-title" hidden><h2 id="rework-title">Доработка заявки</h2><div id="rework-state" role="status" aria-live="polite"></div><div id="rework-content"></div></section>';
-  return '<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">' +
-    '<title>Карточка клиента</title><script async src="https://telegram.org/js/telegram-web-app.js"></script><script>' + require('./auth').clientScript() + '</script><style>' +
+  return '<!doctype html><html lang="ru"' + (desktop ? ' data-workspace="mac"' : '') + '><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">' +
+    '<title>Карточка клиента</title>' + (desktop ? '' : '<script async src="https://telegram.org/js/telegram-web-app.js"></script><script>' + require('./auth').clientScript() + '</script>') + '<style>' +
     '*{box-sizing:border-box}body{margin:0;padding:28px 16px max(28px,env(safe-area-inset-bottom));font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#0e1a2b;background:linear-gradient(140deg,#d7eaff,#d9f2e9 55%,#e8e1ff);min-height:100vh}' +
     'main{max-width:560px;margin:0 auto;padding:24px;border:1px solid rgba(255,255,255,.85);border-radius:26px;background:rgba(255,255,255,.72)}' +
     '.kicker,p{color:#53647b}.kicker{font-size:14px}h1{font-size:26px;line-height:1.2;overflow-wrap:anywhere}h2{font-size:20px;margin-bottom:8px}p{margin:8px 0 20px;overflow-wrap:anywhere}' +

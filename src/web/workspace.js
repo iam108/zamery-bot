@@ -170,6 +170,10 @@ const SELECT_ACCOUNT = `
     AND s.approved IS TRUE AND s.role IN ('lawyer', 'manager')
 `;
 
+async function workspaceAccount(pool, digest) {
+  return (await pool.query(SELECT_ACCOUNT, [digest])).rows[0];
+}
+
 const SELECT_CASES = `
   SELECT c.id, c.org, c.address, c.kind, c.service, c.checklist_key, c.audit_text, c.done, c.total,
     c.data ->> '_stage' AS stage, c.data ->> '_comment' AS note,
@@ -244,7 +248,7 @@ function setupWorkspace(app, options = {}) {
     return handle(async (req, res) => {
       const digest = bearerDigest(req.get('Authorization'));
       if (!digest) return sendError(res, 401, 'unauthorized', 'Подтвердите подключение в боте.');
-      const { rows: [account] } = await pool.query(SELECT_ACCOUNT, [digest]);
+      const account = await workspaceAccount(pool, digest);
       if (!account) return sendError(res, 401, 'unauthorized', 'Подтвердите подключение в боте.');
       return handler(req, res, account, digest);
     });
@@ -256,7 +260,7 @@ function setupWorkspace(app, options = {}) {
     return sendError(res, 404, 'not_found', 'Запись недоступна.');
   }
   async function currentAccount(res, account, digest) {
-    const {rows:[fresh]}=await pool.query(SELECT_ACCOUNT,[digest]);
+    const fresh = await workspaceAccount(pool, digest);
     if (!fresh || fresh.id!==account.id || fresh.role!==account.role) {
       sendError(res,401,'unauthorized','Доступ изменился. Обновите подключение в боте.');return false;
     }
@@ -328,4 +332,4 @@ function setupWorkspace(app, options = {}) {
   }));
 }
 
-module.exports = { SESSION_DDL, setupWorkspace, parsePairing, approvePairing, canPair };
+module.exports = { SESSION_DDL, bearerDigest, workspaceAccount, setupWorkspace, parsePairing, approvePairing, canPair };

@@ -1521,6 +1521,10 @@ function setupHandoff(app, monitor) {
           AND COALESCE(data->>'_stage','') <> 'Архив'
           AND EXISTS (SELECT 1 FROM staff current_actor WHERE current_actor.tg_id=$11 AND current_actor.approved IS TRUE
             AND (current_actor.role='manager' OR $12::boolean OR current_actor.role='lawyer' AND cases.lawyer_tg_id=current_actor.tg_id))
+          ${req.workspaceAccess ? `AND cases.lawyer_tg_id=$11
+            AND EXISTS (SELECT 1 FROM workspace_sessions w JOIN staff s ON s.tg_id=w.staff_id
+              WHERE w.token_digest=$13 AND s.tg_id=$11 AND s.role='lawyer' AND s.approved IS TRUE
+                AND w.revoked_at IS NULL AND w.expires_at>clock_timestamp())` : ''}
           AND (checklist_revision=$8 OR
             (data - '_handoff' - '_workspaceNote' - '_comment' - '_lastClientAction') = ($1::jsonb - '_handoff' - '_workspaceNote' - '_comment' - '_lastClientAction'))
           AND (
@@ -1531,10 +1535,12 @@ function setupHandoff(app, monitor) {
           RETURNING COALESCE(data ->> '_comment', '') AS note, checklist_revision,
             (stage_history -> -1) - 'actor' AS latest_stage_event,
             checklist_before.prior_data AS previous_data,checklist_before.prior_completed_at AS previous_completed_at`,
-        [data, done, total, id, preserveNote, expectedNote, requestedNote, expectedRevision, subOn, due,req.tgUser.id,canManageCases({approved:true,role:'auditor'},req.tgUser.id)]
+        [data, done, total, id, preserveNote, expectedNote, requestedNote, expectedRevision, subOn, due,req.tgUser.id,canManageCases({approved:true,role:'auditor'},req.tgUser.id),
+          ...(req.workspaceAccess ? [req.workspaceAccess.digest] : [])]
       )).rows[0];
       if (!saved) {
         var latest = (await pool.query("SELECT to_jsonb(c) AS access_case, actor.tg_id,actor.role,actor.approved,COALESCE(c.data ->> '_comment', '') AS note, c.checklist_revision, (c.data - '_handoff' - '_workspaceNote' - '_comment' - '_lastClientAction') IS DISTINCT FROM ($2::jsonb - '_handoff' - '_workspaceNote' - '_comment' - '_lastClientAction') AS checklist_changed FROM cases c LEFT JOIN staff actor ON actor.tg_id=$3 WHERE c.id=$1", [id, data,req.tgUser.id])).rows[0];
+        if (req.workspaceAccess && !await req.workspaceAccess.recheck(res)) return;
         if (!latest) return res.status(404).json({ ok: false, error: 'Клиент не найден' });
         if(!canAccessCase(latest,req.tgUser.id,latest.access_case))return res.status(403).json({ok:false,code:'CASE_FORBIDDEN',error:'Этот клиент недоступен вашему аккаунту.'});
         if (latest.access_case?.data?._stage === 'Архив') {
@@ -1594,6 +1600,7 @@ function setupHandoff(app, monitor) {
       if (c.data?._stage === 'Архив') return res.status(409).json({ ok: false, code: 'CHECKLIST_CASE_ARCHIVED', error: 'Для запроса документов сначала верните клиента в работу.' });
       var list = (req.body.missing || []).map(function (x) { return String(x).slice(0, 200); }).slice(0, 40);
       if (!list.length) return res.json({ ok: false, error: 'Список пуст' });
+      if (req.workspaceAccess && !await req.workspaceAccess.recheck(res)) return;
       var msg = '📨 <b>Запросить документы у клиента</b>\n🏢 ' + esc(c.org) + (c.inn ? ' · ИНН ' + esc(c.inn) : '') + '\n\n' +
         list.map(function (x) { return '• ' + esc(x); }).join('\n') +
         '\n\n⚖️ ' + esc(req.staff.name || c.lawyer_name) + '\n#заявка' + c.id;
@@ -1630,15 +1637,18 @@ function setupHandoff(app, monitor) {
       // Reuse the established authenticated checklist address: an additional
       // API path may be intercepted by the hosting provider's browser check.
       if (req.query.manage === '1') {
-        const changed = await getChecklistClientActions().change(req.query.case_id, req.tgUser.id, req.body || {});
+        const changed = await getChecklistClientActions().change(req.query.case_id, req.tgUser.id, req.body || {}, req.workspaceAccess);
         return res.json({ ok: true, ...changed });
       }
       if (req.query.setup === '1') {
-        const configured = await getChecklistSetup().initialize(req.query.case_id, req.tgUser.id, req.body || {});
+        const configured = await getChecklistSetup().initialize(req.query.case_id, req.tgUser.id, req.body || {}, req.workspaceAccess);
         return res.json({ ok: true, case_id: Number(configured.id), checklist_key: configured.checklist_key, revision: Number(configured.checklist_revision) });
       }
-      var c = await getChecklistSetup().prepare(req.query.case_id, req.tgUser.id);
-      const html = checklistExists(c.checklist_key) ? checklistPage(c, LISTS[c.checklist_key], req.tgUser.id) : require('./checklist-setup').setupPage(c, req.tgUser.id);
+      var c = await getChecklistSetup().prepare(req.query.case_id, req.tgUser.id, req.workspaceAccess);
+      if (req.workspaceAccess && !await req.workspaceAccess.recheck(res)) return;
+      const desktop = req.workspaceCaseId === Number(c.id);
+      if (desktop) res.set('X-LRS-Workspace-Case', String(c.id));
+      const html = checklistExists(c.checklist_key) ? checklistPage(c, LISTS[c.checklist_key], req.tgUser.id, desktop) : require('./checklist-setup').setupPage(c, req.tgUser.id, desktop);
       res.set('Cache-Control', 'no-store').set('X-LRS-Checklist-View', '1').send(html);
     } catch (error) {
       if (error.status) return res.status(error.status).json({ ok: false, code: error.code, error: error.message });
@@ -1657,6 +1667,7 @@ function setupHandoff(app, monitor) {
       var checked = await recipients.loadRecipientAccess(pool, client, rows.map(r => r.created_by), Date.now());
       client = checked.client;
       if (!requireCase(req, res, client)) return;
+      if (req.workspaceAccess && !await req.workspaceAccess.recheck(res)) return;
       var access = checked.access;
       var decisionAccess = Object.assign({}, access, { allowed: access.allowed.filter(id => id === String(client.lawyer_tg_id)), next_at: reminderRetryAt(access.next_at,true) });
       res.json({ ok: true, decisionDeliveryStatus: delivery.decisionReminderStatus(client, process.env.CLIENTS_CHAT_ID, Date.now(), when => reminderRetryAt(when,true), decisionAccess), items: rows.map(function (r) {
@@ -1679,7 +1690,7 @@ function setupHandoff(app, monitor) {
             ![req.body.deadline,req.body.expectedDeadline].every(d => d === null || validCalendarDate(d) && !d.startsWith('0000-'))) {
           return res.status(400).json({ok:false,error:'Проверьте номер напоминания и срок выполнения.'});
         }
-        const change = await require('./reminder-recipients').setDeadline(pool,req.tgUser.id,req.body);
+        const change = await require('./reminder-recipients').setDeadline(pool,req.tgUser.id,req.body,req.workspaceAccess);
         if (change.error) return res.status(change.status).json({ok:false,error:change.error});
         return res.json({ok:true,id:change.id,deadline:change.deadline});
       }
@@ -1701,7 +1712,10 @@ function setupHandoff(app, monitor) {
         WHERE c.id=$1 AND actor.approved IS TRUE
           AND (actor.role='manager' OR $3::boolean OR actor.role='lawyer' AND c.lawyer_tg_id=actor.tg_id)
         FOR SHARE OF c,actor`, [id,req.tgUser.id,canManageCases({approved:true,role:'auditor'},req.tgUser.id)])).rows[0];
-      if (!actor) { await connection.query('ROLLBACK'); return res.status(403).json({ok:false,code:'CASE_FORBIDDEN',error:'Этот клиент недоступен вашему аккаунту.'}); }
+      if (!actor || (req.workspaceAccess && !await req.workspaceAccess.allowed(connection))) {
+        await connection.query('ROLLBACK');
+        return res.status(403).json({ok:false,code:'CASE_FORBIDDEN',error:'Этот клиент недоступен вашему аккаунту.'});
+      }
       if (actor.stage === 'Архив') {
         await connection.query('ROLLBACK');
         return res.status(409).json({ok:false,code:'CASE_ARCHIVED',error:'Клиент в архиве. Сначала верните его в работу.'});
@@ -1723,7 +1737,7 @@ function setupHandoff(app, monitor) {
   app.post('/api/checklist/reminders/done', async function (req, res) {
     try {
       await ensureTables(); await ensureDeadlines();
-      if (!await require('./reminder-recipients').completeReminder(pool, parseInt(req.body.id) || 0, req.tgUser.id)) return res.status(403).json({ ok: false, code: 'CASE_FORBIDDEN', error: 'Этот клиент недоступен вашему аккаунту.' });
+      if (!await require('./reminder-recipients').completeReminder(pool, parseInt(req.body.id) || 0, req.tgUser.id, req.workspaceAccess)) return res.status(403).json({ ok: false, code: 'CASE_FORBIDDEN', error: 'Этот клиент недоступен вашему аккаунту.' });
       res.json({ ok: true });
     }
     catch (e) { console.error(e); res.json({ ok: false, error: e.message }); }
@@ -1735,6 +1749,7 @@ function setupHandoff(app, monitor) {
     var client = (await pool.query('SELECT * FROM cases WHERE id=$1', [id])).rows[0];
     if (!requireCase(req, res, client)) return;
     if (!checklistExists(client.checklist_key)) return res.status(409).json({ ok: false, code: 'CHECKLIST_SETUP_REQUIRED', error: 'Сначала выберите чек-лист клиента.' });
+    if (req.workspaceAccess && !await req.workspaceAccess.recheck(res)) return;
     res.json({ ok: true, url: (process.env.WEBAPP_URL || '') + '/checklist?case_id=' + id + '&print=1&' + auth.signCase(id, 24) });
   }));
 }
@@ -2134,7 +2149,7 @@ function checklistClient() {
     : CASE.lawyer;
   var root = document.getElementById('list');
   var REM = null; // напоминания по клиенту (с сервера)
-  var REM_LOAD = 0;
+  var REM_LOAD = 0, REM_ERROR = false;
   var REM_DRAFT = { text: '', date: null, deadline: '' }, REM_PENDING = null, REM_ATTEMPT = null;
   var reminderDraftKey = 'zamery_reminder_' + CASE.id + '_' + String(CFG.viewer || '');
   var reminderUUID = /^[a-f\d]{8}-[a-f\d]{4}-[1-8][a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i;
@@ -2179,8 +2194,13 @@ function checklistClient() {
   }
   function loadReminders() {
     var generation = ++REM_LOAD;
-    fetch('/api/checklist/reminders?case_id=' + CASE.id).then(function (r) { return r.json(); })
-      .then(function (j) { if (j.ok && generation === REM_LOAD) { REM = j.items; DECISION_DELIVERY = j.decisionDeliveryStatus || null; render(); } }).catch(function () {});
+    if (REM_ERROR) { REM_ERROR = false; render(); }
+    checklistRequest('/api/checklist/reminders?case_id=' + CASE.id, {}, function (r) { return r.json(); })
+      .then(function (j) {
+        if (generation !== REM_LOAD) return;
+        if (!j || !j.ok || !Array.isArray(j.items)) throw new Error('reminders');
+        REM = j.items; DECISION_DELIVERY = j.decisionDeliveryStatus || null; render();
+      }).catch(function () { if (generation === REM_LOAD) { REM_ERROR = true; render(); } });
   }
 
   function deadlineEditor(r) {
@@ -2296,7 +2316,13 @@ function checklistClient() {
     // ⏰ Напоминания — в 9:00 по Москве в личку
     var rg = group('rem', '⏰ Напоминания' + (REM && REM.length ? ' (' + REM.length + ')' : ''), null);
     var caseReadOnly = CASE.archived || D._stage === 'Архив';
-    if (REM === null) rg.body.appendChild(el('div', 'row meta', 'Загружаю…'));
+    if (REM_ERROR) {
+      rg.body.appendChild(el('div', 'row meta', 'Не удалось обновить напоминания.'));
+      var retryReminders = el('button', 'sign', 'Загрузить ещё раз');
+      retryReminders.type = 'button'; retryReminders.onclick = loadReminders;
+      rg.body.appendChild(retryReminders);
+    }
+    if (REM === null) { if (!REM_ERROR) rg.body.appendChild(el('div', 'row meta', 'Загружаю…')); }
     else {
       if (DECISION_DELIVERY) rg.body.appendChild(el('div', 'row meta', 'Проверить решение · ' + reminderStatusLabel(DECISION_DELIVERY)));
       REM.forEach(function (r) {
@@ -2905,7 +2931,7 @@ function checklistClient() {
       if (dirty || JSON.stringify(D) !== snapshot) { backup(); setSt('saving', 'Сохраняю…'); timer = setTimeout(flush, 400); }
       else {
         dropBackup(); setSt('ok', 'Сохранено');
-        if (D._stage === 'Архив') window.location.reload();
+        if (D._stage === 'Архив') { if (CFG.desktop && window.lrsReload) window.lrsReload(true); else window.location.reload(); }
       }
       return true;
     }
@@ -2926,6 +2952,16 @@ function checklistClient() {
     retryTimer = setTimeout(function () { clearInterval(countdown); setSt('saving', 'Сохраняю…'); flush(); }, wait * 1000);
     return false;
   }
+  // A Mac window may close before the debounce timer, or during an earlier write.
+  // Never dismiss on the acknowledgement of an older version of the form.
+  if (CFG.desktop) {
+    window.lrsFlush = async function () {
+      do {
+        if (!await flush()) return false;
+      } while (inFlight || JSON.stringify(D) !== lastSaved);
+      return true;
+    };
+  }
   // Свернули Telegram или закрыли чек-лист — сохраняем сразу
   document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden') flush(); });
   window.addEventListener('pagehide', function () { flush(); });
@@ -2936,7 +2972,7 @@ function checklistClient() {
     if (!backup()) { connectionStatus(); return; }
     // Reload this same webview, retaining Telegram auth/session and cookies.
     // Opening an external browser would not repair the mini-app's connection.
-    window.location.reload();
+    if (CFG.desktop && window.lrsReload) window.lrsReload(false); else window.location.reload();
   };
   // Тап по статусу — сохранить прямо сейчас
   document.getElementById('st').onclick = function () {
@@ -2944,11 +2980,17 @@ function checklistClient() {
       var recovery = JSON.stringify({ case_id: CASE.id, data: D, revision: checklistRevision }, null, 2);
       try { localStorage.setItem(LKEY + ':recovery', recovery); }
       catch (error) { alertMsg('Не удалось сохранить копию на устройстве. Не закрывайте чек-лист и повторите попытку.'); return; }
+      if (CFG.desktop && window.lrsRecovery) {
+        window.lrsRecovery(recovery).then(function (saved) {
+          if (saved) { dropBackup(); window.lrsReload(false); }
+        }).catch(function () { alertMsg('Не удалось сохранить копию. Сохраните изменения перед закрытием.'); });
+        return;
+      }
       var copy = document.createElement('a'), copyUrl = URL.createObjectURL(new Blob([recovery], { type: 'application/json' }));
       copy.href = copyUrl; copy.download = 'checklist-draft-' + CASE.id + '.json'; copy.click();
       setTimeout(function () { URL.revokeObjectURL(copyUrl); }, 1000);
       dropBackup();
-      window.location.reload();
+      if (CFG.desktop && window.lrsReload) window.lrsReload(false); else window.location.reload();
       return;
     }
     if (noteConflict !== null) {
@@ -3023,7 +3065,7 @@ function checklistClient() {
   else setSt('ok', CASE.archived ? 'Архив · только чтение' : 'Сохранено');
 }
 
-function checklistPage(c, L, actorId) {
+function checklistPage(c, L, actorId, desktop = false) {
   const archived = c.data?._stage === 'Архив';
   const archiveUI = require('./checklist-setup');
   var css = [
@@ -3160,7 +3202,7 @@ function checklistPage(c, L, actorId) {
   ].join('\n');
 
   var cfg = {
-    list: L, viewer: actorId, data: Object.fromEntries(Object.entries(c.data || {}).filter(function (entry) { return entry[0] !== '_handoff' && entry[0] !== '_lastClientAction'; })), stages: STAGES,
+    list: L, viewer: actorId, desktop, data: Object.fromEntries(Object.entries(c.data || {}).filter(function (entry) { return entry[0] !== '_handoff' && entry[0] !== '_lastClientAction'; })), stages: STAGES,
     caseInfo: { id: c.id, service: c.service, lawyer: c.lawyer_name, region: c.region, revision: Number(c.checklist_revision) || 0, archived }
   };
 
@@ -3170,9 +3212,9 @@ function checklistPage(c, L, actorId) {
     'Клиент: <b>' + esc(c.client) + '</b>' + (c.phone ? ', ' + esc(c.phone) : '') + '. Юрист: <b>' + esc(c.lawyer_name) + '</b>'
   ].filter(Boolean).join('<br>');
 
-  return '<!DOCTYPE html><html lang="ru"><head><meta charset="UTF-8">' +
+  return '<!DOCTYPE html><html lang="ru"' + (desktop ? ' data-workspace="mac"' : '') + '><head><meta charset="UTF-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">' +
-    '<title>Чек-лист — ' + esc(c.org) + '</title><script async src="https://telegram.org/js/telegram-web-app.js"></script><script>' + require('./auth').clientScript() + '</script>' +
+    '<title>Чек-лист — ' + esc(c.org) + '</title>' + (desktop ? '' : '<script async src="https://telegram.org/js/telegram-web-app.js"></script><script>' + require('./auth').clientScript() + '</script>') +
     '<style>' + css + '</style></head><body>' +
     '<div class="field" aria-hidden="true"><i></i><i></i><i></i></div>' +
     '<header class="top"><div class="kicker">' + esc(L.title) + '</div><h1>' + esc(c.org) + '</h1><div class="facts">' + facts + '</div></header>' +

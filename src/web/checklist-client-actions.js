@@ -32,7 +32,7 @@ function restorePlan(client) {
 }
 
 function createChecklistClientActions({ pool }) {
-  return { async change(caseId, actorId, body) {
+  return { async change(caseId, actorId, body, workspace) {
     const id = positive(caseId, 2147483647), actor = positive(actorId);
     if (!id) fail(400, 'CLIENT_ACTION_CASE_INVALID', 'Проверьте номер клиента.');
     if (!actor) fail(403, 'CASE_FORBIDDEN', 'Этот клиент недоступен вашему аккаунту.');
@@ -51,7 +51,7 @@ function createChecklistClientActions({ pool }) {
       const staff = (await connection.query('SELECT * FROM staff WHERE tg_id=$1 FOR SHARE', [actor])).rows[0];
       if (!client) fail(404, 'CLIENT_ACTION_CASE_NOT_FOUND', 'Клиент не найден.');
       // The current assignment and approval gate exact replays as well as writes.
-      if (!canAccessCase(staff, actor, client))
+      if (!canAccessCase(staff, actor, client) || (workspace && !await workspace.allowed(connection)))
         fail(403, 'CASE_FORBIDDEN', 'Этот клиент недоступен вашему аккаунту.');
       if (client.data != null && !object(client.data))
         fail(409, 'CASE_DATA_INVALID', 'Сведения клиента требуют проверки менеджером. Данные не изменены.');

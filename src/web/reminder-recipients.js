@@ -37,7 +37,7 @@ async function loadRecipientAccess(db, client, creators = [], now = Date.now(), 
   }
 }
 
-async function completeReminder(db, reminderId, actorId) {
+async function completeReminder(db, reminderId, actorId, workspace) {
   if (!/^[1-9]\d*$/.test(String(reminderId)) || !Number.isSafeInteger(Number(reminderId)) || Number(reminderId)>2147483647 ||
       !/^[1-9]\d*$/.test(String(actorId)) || !Number.isSafeInteger(Number(actorId))) return false;
   // The mutation uses current approval, role and assignment together. A read
@@ -48,7 +48,10 @@ async function completeReminder(db, reminderId, actorId) {
       AND COALESCE(c.data->>'_stage','') <> 'Архив'
       AND actor.tg_id=$2 AND actor.approved=true
       AND (actor.role='manager' OR $3::boolean OR actor.role='lawyer' AND c.lawyer_tg_id=actor.tg_id)
-    RETURNING reminder.id`, [Number(reminderId), actorId, admin]);
+      ${workspace ? `AND c.id=$4 AND c.lawyer_tg_id=actor.tg_id AND actor.role='lawyer'
+        AND EXISTS (SELECT 1 FROM workspace_sessions w WHERE w.token_digest=$5 AND w.staff_id=actor.tg_id
+          AND w.revoked_at IS NULL AND w.expires_at>clock_timestamp())` : ''}
+    RETURNING reminder.id`, [Number(reminderId), actorId, admin, ...(workspace ? [workspace.caseId, workspace.digest] : [])]);
   return result.rows.length > 0;
 }
 
@@ -60,7 +63,7 @@ function canEditDeadline(actor, actorId, client, reminder) {
      String(reminder.created_by) === String(actorId));
 }
 
-async function setDeadline(pool, actorId, { case_id, id, deadline, expectedDeadline }) {
+async function setDeadline(pool, actorId, { case_id, id, deadline, expectedDeadline }, workspace) {
   const connection = await pool.connect();
   try {
     await connection.query('BEGIN');
@@ -71,7 +74,7 @@ async function setDeadline(pool, actorId, { case_id, id, deadline, expectedDeadl
       FROM case_reminders r JOIN cases c ON c.id=r.case_id JOIN staff actor ON actor.tg_id=$3
       WHERE r.id=$1 AND c.id=$2
       FOR SHARE OF c,actor FOR UPDATE OF r`, [id,case_id,actorId])).rows[0];
-    if (!row || !canEditDeadline(row, actorId, { lawyer_tg_id: row.lawyer_tg_id, data: { _stage: row.stage } }, row)) {
+    if (!row || (workspace && !await workspace.allowed(connection)) || !canEditDeadline(row, actorId, { lawyer_tg_id: row.lawyer_tg_id, data: { _stage: row.stage } }, row)) {
       await connection.query('ROLLBACK');
       return { status: 403, error: 'Срок недоступен для изменения. Обновите чек-лист.' };
     }

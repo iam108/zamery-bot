@@ -279,7 +279,7 @@ function createCaseReworkService(options = {}) {
     await record(request, phase, 'confirmed', Number(result.message_id));
   }
 
-  async function mutate(body, actorId, phase) {
+  async function mutate(body, actorId, phase, workspace) {
     const caseId = caseNumber(body.case_id);
     if (!positive(actorId)) denied();
     const isReturn = phase === 'return';
@@ -291,6 +291,7 @@ function createCaseReworkService(options = {}) {
     await ensure();
     const pending = await transaction(async client => {
       const row = await lockedContext(client, caseId);
+      if (workspace && !await workspace.allowed(client)) denied();
       const access = participant(row, actorId);
       if (!access || access.role !== (isReturn ? 'lawyer' : 'manager')) denied();
       if (access.unavailable) fail(409, 'CASE_REWORK_UNAVAILABLE', access.unavailable);
@@ -311,9 +312,10 @@ function createCaseReworkService(options = {}) {
       let result;
       if (!positive(actorId)) denied();
       if (body.action === 'get_rework') result = await get(body.case_id, actorId);
-      else if (body.action === 'return_for_rework') result = await mutate(body, actorId, 'return');
+      else if (body.action === 'return_for_rework') result = await mutate(body, actorId, 'return', req.workspaceAccess);
       else if (body.action === 'resolve_rework') result = await mutate(body, actorId, 'resolution');
       else fail(400, 'CASE_REWORK_INVALID', 'Неизвестное действие доработки.');
+      if (req.workspaceAccess && !await req.workspaceAccess.recheck(res)) return;
       return res.json({ ok: true, rework: result });
     } catch (error) {
       if (error.status) return res.status(error.status).json({ ok: false, code: error.code, error: error.message });
