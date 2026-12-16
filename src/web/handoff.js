@@ -87,6 +87,31 @@ function requireCase(req, res, row) {
   res.status(403).json({ ok: false, code: 'CASE_FORBIDDEN', error: 'Этот клиент недоступен вашему аккаунту.' });
   return false;
 }
+// A visible editor checks for changes without calling prepare(), which can
+// initialise an unconfigured profile. Note-only writes do not bump revision.
+async function syncChecklist(req, res) {
+  res.set('Cache-Control', 'no-store');
+  const { case_id, revision, note } = req.body || {};
+  if (req.query.sync !== '1' || Object.keys(req.query).length !== 2 ||
+      !Number.isInteger(case_id) || case_id <= 0 || case_id > 2147483647 || String(case_id) !== req.query.case_id ||
+      !Number.isSafeInteger(revision) || revision < 0 || typeof note !== 'string')
+    return res.status(400).json({ ok:false, code:'invalid_sync' });
+  const { rows:[row] } = await pool.query(`
+    SELECT c.lawyer_tg_id, c.checklist_revision, c.checklist_key, s.role, s.approved,
+      CASE WHEN c.checklist_revision <> $2 OR COALESCE(c.data->>'_comment','') <> $3
+        THEN c.data - '_handoff' - '_lastClientAction' - '_workspaceNote' END AS changes,
+      CASE WHEN c.checklist_revision <> $2 THEN c.stage_history END AS history
+    FROM cases c LEFT JOIN staff s ON s.tg_id=$4 WHERE c.id=$1`,
+    [case_id, revision, note, req.tgUser.id]);
+  if (!requireCase(req, res, row)) return;
+  if (!canAccessCase(row, req.tgUser.id, row)) return res.status(403).json({ ok:false, code:'CASE_FORBIDDEN' });
+  if (req.workspaceAccess && !await req.workspaceAccess.recheck(res)) return;
+  if (!checklistExists(row.checklist_key)) return res.status(409).json({ ok:false, code:'CHECKLIST_SETUP_REQUIRED' });
+  if (!row.changes) return res.json({ ok:true, changed:false });
+  const events = (row.history || []).filter(event => event.revision > revision)
+    .map(({from_stage,to_stage,at,name,source,revision}) => ({from_stage,to_stage,at,name,source,revision}));
+  return res.json({ ok:true, changed:true, case_id, revision:row.checklist_revision, data:row.changes, events });
+}
 function validCalendarDate(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const date = new Date(value + 'T12:00:00Z');
@@ -1636,6 +1661,7 @@ function setupHandoff(app, monitor) {
     try {
       // Reuse the established authenticated checklist address: an additional
       // API path may be intercepted by the hosting provider's browser check.
+      if (req.query.sync !== undefined) return await syncChecklist(req, res);
       if (req.query.manage === '1') {
         const changed = await getChecklistClientActions().change(req.query.case_id, req.tgUser.id, req.body || {}, req.workspaceAccess);
         return res.json({ ok: true, ...changed });
@@ -2788,7 +2814,9 @@ function checklistClient() {
     }
     return JSON.stringify(left, ordered) === JSON.stringify(right, ordered);
   }
+  var editGeneration = 0;
   function changed() {
+    editGeneration++;
     if (inFlight) dirty = true;
     backup();
     if (connectionBlocked) connectionStatus();
@@ -2835,6 +2863,20 @@ function checklistClient() {
     });
     try { return await Promise.race([Promise.resolve(fetch(url, requestOptions)).then(consume), deadline]); }
     finally { clearTimeout(deadlineTimer); }
+  }
+  function appendStage(event) {
+    if (event) {
+      var history = document.getElementById('case-history');
+      var list = history && history.querySelector('ol');
+      if (list && list.firstElementChild?.dataset.revision !== String(event.revision)) {
+        var row = el('li'); row.dataset.revision = String(event.revision);
+        row.appendChild(el('strong', '', event.from_stage + ' → ' + event.to_stage));
+        row.appendChild(el('br'));
+        row.appendChild(el('small', '', new Date(event.at).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' }) +
+          ' мск · ' + (event.name || 'Сотрудник') + ' · ' + (event.source === 'checklist' ? 'чек-лист' : 'карточка')));
+        list.prepend(row); history.hidden = false;
+      }
+    }
   }
   function flush() {
     clearTimeout(timer);
@@ -2897,18 +2939,7 @@ function checklistClient() {
       return false;
     }
     if (ok) {
-      if (j.stageEvent) {
-        var history = document.getElementById('case-history');
-        var list = history && history.querySelector('ol'), event = j.stageEvent;
-        if (list && list.firstElementChild?.dataset.revision !== String(event.revision)) {
-          var row = el('li'); row.dataset.revision = String(event.revision);
-          row.appendChild(el('strong', '', event.from_stage + ' → ' + event.to_stage));
-          row.appendChild(el('br'));
-          row.appendChild(el('small', '', new Date(event.at).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' }) +
-            ' мск · ' + (event.name || 'Сотрудник') + ' · ' + (event.source === 'checklist' ? 'чек-лист' : 'карточка')));
-          list.prepend(row); history.hidden = false;
-        }
-      }
+      appendStage(j.stageEvent);
       var draftNote = D._comment || '';
       if (savedNote !== sentNote && draftNote !== sentNote && draftNote !== savedNote) {
         noteConflict = savedNote;
@@ -3063,6 +3094,55 @@ function checklistClient() {
   loadReminders();
   if (restored) { setSt('saving', 'Восстановлены несохранённые отметки, сохраняю…'); setTimeout(flush, 300); }
   else setSt('ok', CASE.archived ? 'Архив · только чтение' : 'Сохранено');
+
+  // Only a clean, idle editor may adopt another device's answers. Recheck
+  // after the response, even if a local write completed during the request.
+  var polling = false;
+  function canRefresh() {
+    return document.visibilityState === 'visible' && !CASE.archived && D._stage !== 'Архив' &&
+      !pendingSave && !inFlight && !checklistConflict && noteConflict === null && !accessDenied &&
+      !connectionBlocked && !REM_PENDING && !REM_ATTEMPT && !REM?.some(r => r.savingDeadline) &&
+      !document.activeElement?.matches('input,textarea,select,[contenteditable]') &&
+      !document.querySelector('#archive-prompt,.remedit[open],.remx:disabled,.reqbtn:disabled,#rework-message,#printBtn:disabled') &&
+      JSON.stringify(D) === lastSaved;
+  }
+  async function syncVisible() {
+    if (polling || !canRefresh()) return;
+    polling = true;
+    var generation = editGeneration, revision = checklistRevision, note = noteBase;
+    try {
+      var update = await checklistRequest('/checklist/view?case_id=' + CASE.id + '&sync=1', {
+        method:'POST', headers:{ 'Content-Type':'application/json' },
+        body:JSON.stringify({ case_id:CASE.id, revision:revision, note:note })
+      }, function (response) { return response.ok ? response.json() : null; });
+      if (!update?.ok || update.changed !== true || update.case_id !== CASE.id ||
+          !Number.isSafeInteger(update.revision) || update.revision < revision ||
+          !update.data || typeof update.data !== 'object' || Array.isArray(update.data) ||
+          generation !== editGeneration || revision !== checklistRevision || note !== noteBase || !canRefresh()) return;
+      var y = window.scrollY;
+      root.querySelectorAll('.grp[id^="g-"]').forEach(function (section) {
+        OPEN[section.id.slice(2)] = !section.classList.contains('closed');
+      });
+      D = CFG.data = update.data;
+      noteBase = D._comment || '';
+      checklistRevision = CASE.revision = update.revision;
+      CASE.archived = D._stage === 'Архив';
+      lastSaved = JSON.stringify(D);
+      if (Array.isArray(update.events)) update.events.forEach(appendStage);
+      render();
+      if (CASE.archived) setSt('ok', 'Архив · только чтение');
+      // Mac navigation reapplies the active section in a MutationObserver.
+      requestAnimationFrame(function () { if (generation === editGeneration) window.scrollTo(0, y); });
+    } catch (_) {
+      // A missed read must never trigger the save retry or overwrite a draft.
+    } finally { polling = false; }
+  }
+  if (!CASE.archived && !new URLSearchParams(location.search).has('print')) {
+    document.addEventListener('visibilitychange', syncVisible);
+    window.addEventListener('focus', syncVisible);
+    window.addEventListener('online', syncVisible);
+    setInterval(syncVisible, 25000);
+  }
 }
 
 function checklistPage(c, L, actorId, desktop = false) {

@@ -68,6 +68,26 @@ test('Mac checklist uses the assigned lawyer only, even when the Telegram identi
   assert.equal((await call(token, id, view(id) + '&manage=1', { action:'archive_client' })).status, 404);
 });
 
+test('Live checklist sync is a scoped, read-only delta including note-only changes without internal fields', async () => {
+  const token = await session(), id = await seed(), url = view(id) + '&sync=1';
+  const body = { case_id:id, revision:7, note:'private-note' };
+  await service.pool.query(`UPDATE cases SET data=data || '{"_handoff":{"sensitive":"secret"},"_lastClientAction":{"actor":1},"_workspaceNote":true}' WHERE id=$1`, [id]);
+  const original = await row(id);
+  const idle = await call(token, id, url, body);
+  assert.deepEqual(idle.data, { ok:true, changed:false });
+  assert.equal(idle.headers.get('cache-control'), 'no-store');
+  const changed = await call(token, id, url, { ...body, note:'' });
+  assert.equal(changed.data.revision,7);
+  assert.deepEqual(changed.data.data, { _stage:'Сбор документов', _comment:'private-note' });
+  assert.deepEqual(await row(id), original);
+  assert.equal((await call(token, id, url, { ...body, case_id:id+1 })).status,400);
+  assert.equal((await call(token, id, url + '&setup=1', body)).status,400);
+  assert.equal((await call(token, id, url, { ...body, revision:-1 })).status,400);
+  await service.pool.query('UPDATE cases SET lawyer_tg_id=3002 WHERE id=$1',[id]);
+  assert.equal((await call(token, id, url, body)).status,404);
+  assert.equal((await call(await session(2001), id, url, body)).status,403);
+});
+
 test('Revocation, session expiry, manager read-only and unapproved staff apply on each request', async () => {
   const id = await seed(), manager = await session(2001), revoked = await session(), expired = await session();
   await service.pool.query('UPDATE workspace_sessions SET revoked_at=NOW() WHERE token_digest=$1', [digest(revoked)]);

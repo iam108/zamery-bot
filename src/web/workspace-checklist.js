@@ -30,7 +30,7 @@ function target(route, req, caseId) {
     const params = Object.keys(q).filter(key => key !== 'case_id');
     if (!params.length) return {};
     if (!view || params.length !== 1) return null;
-    if (q.setup === '1' && id(body.case_id) === caseId) return {};
+    if ((q.setup === '1' || q.sync === '1') && id(body.case_id) === caseId) return {};
     if (q.manage === '1' && body.action === 'archive_client') return {};
     return null;
   }

@@ -53,6 +53,8 @@ async function desktop(t, id, token, failReminders = false) {
   const context = await browser.newContext({ viewport: { width: 1100, height: 760 } });
   const errors = [], blocked = [];
   t.after(async () => {
+    await page.unrouteAll({ behavior: 'wait' });
+    await context.unrouteAll({ behavior: 'wait' });
     await context.close();
     assert.deepEqual(errors, []);
     assert.deepEqual(blocked, []);
@@ -104,6 +106,106 @@ async function telegram(t, id) {
 
 const button = (locator, name) => locator.getByRole('button', { name, exact: true });
 const item = (page, label) => page.locator('#list .row').filter({ has: page.getByText(label, { exact: true }) });
+const isSync = response => response.url().endsWith('&sync=1');
+
+async function sync(page, event = 'focus') {
+  const [response] = await Promise.all([
+    page.waitForResponse(isSync),
+    page.evaluate(name => (name === 'focus' ? window : document).dispatchEvent(new Event(name)), event)
+  ]);
+  assert.equal(response.status(), 200);
+  return response.json();
+}
+
+test('Already open Telegram and Mac forms sync answers, stages and note-only edits without a reload or extra save', { timeout: 60000 }, async t => {
+  const id = await seed(), token = await pair(), mac = await desktop(t,id,token), tg = await telegram(t,id);
+  let writes = 0;
+  for (const page of [mac,tg]) {
+    page.on('request', request => { if (request.url().endsWith('/api/checklist/save')) writes++; });
+    await page.evaluate(() => { window.originalDocument = true; });
+  }
+  await tg.locator('#g-passport .gh').click();
+  await tg.evaluate(() => window.scrollTo(0,320));
+  await button(mac.locator('#g-passport'),'Собственность').click();
+  await button(mac.locator('#g-stage'),'Подано').click();
+  await mac.locator('#lawyer-note').fill('Из приложения');
+  await mac.locator('#st').click();
+  await mac.locator('#st.ok').waitFor();
+  const changes = await sync(tg, 'visibilitychange');
+  assert.equal(changes.changed, true);
+  assert.ok(changes.events.length && !('actor' in changes.events[0]));
+  await tg.waitForFunction(() => document.querySelector('#lawyer-note').value === 'Из приложения');
+  assert.equal(await tg.locator('#g-passport .sg.on').textContent(),'Собственность');
+  assert.equal(await tg.locator('#g-stage .sg.on').textContent(),'Подано');
+  assert.equal(await tg.locator('#case-history li').count(),1);
+  assert.equal(await tg.locator('#g-passport.closed').count(),1);
+  assert.equal(await tg.evaluate(() => window.scrollY),320);
+  await tg.locator('#lawyer-note').fill('Из Telegram');
+  await tg.locator('#st').click();
+  await tg.locator('#st.ok').waitFor();
+  const note = await sync(mac);
+  assert.equal(note.revision,changes.revision);
+  await mac.waitForFunction(() => document.querySelector('#lawyer-note').value === 'Из Telegram');
+  assert.deepEqual(await sync(mac),{ ok:true, changed:false });
+  assert.equal(await mac.evaluate(() => window.lrsFlush()), true);
+  for (const page of [mac,tg]) assert.equal(await page.evaluate(() => window.originalDocument), true);
+  assert.equal(writes,2);
+});
+
+test('Only visible idle forms poll every 25 seconds, with a remote archive switching Telegram to read-only', { timeout: 60000 }, async t => {
+  const id = await seed(), token = await pair(), mac = await desktop(t,id,token), tg = await telegram(t,id);
+  await tg.clock.install();
+  await tg.reload();
+  await tg.getByPlaceholder('О чём напомнить').waitFor();
+  let polls = 0;
+  tg.on('request', request => { if (isSync(request)) polls++; });
+  await tg.evaluate(() => Object.defineProperty(document,'visibilityState',{ value:'hidden', configurable:true }) && true);
+  await tg.clock.fastForward(25001);
+  await tg.evaluate(() => delete document.visibilityState);
+  await tg.locator('#lawyer-note').focus();
+  await tg.clock.fastForward(25001);
+  assert.equal(polls,0);
+  await tg.locator('#lawyer-note').blur();
+  // The actual Mac bridge closes on archive. A fallback location.reload()
+  // would race teardown and issue an unauthorized request for a closed case.
+  await mac.evaluate(() => { window.lrsReload = archived => { window.archived = archived; }; });
+  await button(mac.locator('#g-stage'),'Архив').click();
+  await button(mac.locator('#archive-prompt'),'Убрать в архив').click();
+  await mac.waitForFunction(() => window.archived === true);
+  assert.equal((await stored(id)).data._stage,'Архив');
+  await Promise.all([tg.waitForResponse(isSync),tg.clock.fastForward(25001)]);
+  await tg.locator('#lawyer-note[readonly]').waitFor();
+  assert.match(await tg.locator('#st').innerText(),/Архив/);
+  await tg.clock.fastForward(50001);
+  assert.equal(polls,1);
+});
+
+test('A delayed poll cannot replace a focused draft or reset the conflict baseline', { timeout: 60000 }, async t => {
+  const id = await seed(), token = await pair(), mac = await desktop(t,id,token), tg = await telegram(t,id);
+  await button(tg.locator('#g-passport'),'Собственность').click();
+  await tg.locator('#st').click();
+  await tg.locator('#st.ok').waitFor();
+  let release, held = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  await mac.route('**/checklist/view?*&sync=1', async route => {
+    const response = await route.fetch({ headers:{ ...route.request().headers(), ...headers(token,id) }, maxRedirects:0 });
+    held = true;
+    await gate;
+    return route.fulfill({ response });
+  }, { times:1 });
+  const reading = sync(mac);
+  try {
+    await until(() => held,'The read response must be held');
+    await button(mac.locator('#g-passport'),'Аренда').click();
+    await mac.locator('#lawyer-note').fill('Локальный черновик');
+  } finally { release(); }
+  assert.equal((await reading).changed,true);
+  assert.equal(await mac.evaluate(() => window.lrsFlush()),false);
+  assert.equal(await mac.locator('#lawyer-note').inputValue(),'Локальный черновик');
+  assert.equal(await mac.evaluate(() => document.activeElement.id),'lawyer-note');
+  assert.equal((await stored(id)).data.basis,'Собственность');
+  assert.match(await mac.locator('#st').innerText(),/изменился в другом окне/);
+});
 
 test('Mac checklist autosaves real answers and notes, updates the workspace and opens identically in Telegram', { timeout: 60000 }, async t => {
   const id = await seed(), token = await pair(), mac = await desktop(t, id, token);
