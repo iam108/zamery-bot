@@ -17,13 +17,13 @@ async function main() {
 
   const app = express();
 
-  setupWeb(app);
+  const monitor = setupWeb(app);
 
   app.listen(PORT, '0.0.0.0', function() {
     console.log('Server on port ' + PORT);
   });
 
-  const bot = setupBot();
+  const bot = setupBot(monitor);
   await bot.telegram.deleteWebhook({ drop_pending_updates: false });
   bot.launch({}, () => {
     console.log('Bot started polling');

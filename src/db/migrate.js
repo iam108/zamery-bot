@@ -121,9 +121,11 @@ async function migrate() {
       DO $$ BEGIN
         IF to_regclass('cases') IS NOT NULL THEN
           ALTER TABLE cases ADD COLUMN IF NOT EXISTS checklist_revision INT NOT NULL DEFAULT 0;
+          ALTER TABLE cases ADD COLUMN IF NOT EXISTS stage_history JSONB NOT NULL DEFAULT '[]';
           ALTER TABLE cases ADD COLUMN IF NOT EXISTS decision_reminder_delivery JSONB NOT NULL DEFAULT '{}';
         END IF;
         IF to_regclass('case_reminders') IS NOT NULL THEN
+          ALTER TABLE case_reminders ADD COLUMN IF NOT EXISTS deadline DATE;
           ALTER TABLE case_reminders ADD COLUMN IF NOT EXISTS delivery JSONB NOT NULL DEFAULT '{}';
           ALTER TABLE case_reminders ADD COLUMN IF NOT EXISTS request_id UUID;
           ALTER TABLE case_reminders ADD COLUMN IF NOT EXISTS request_signature TEXT;

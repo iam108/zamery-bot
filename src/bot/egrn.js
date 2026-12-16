@@ -656,7 +656,7 @@ function cardText(o, extra) {
     'Заказал(а): ' + esc(o.ordered_name || '') + budgetSuffix(o.chat_id, esc(o.budget_text || '')) + (extra ? '\n' + extra : '');
 }
 
-function setupEgrn(bot) {
+function setupEgrn(bot, monitor) {
   ensureTables().catch(function (e) { console.error('egrn tables:', e.message); });
   const CHAT = function () { return process.env.EGRN_CHAT_ID; };
   const waitInput = {}; // userId → время ожидания строки с кадастровым номером
@@ -956,12 +956,14 @@ function setupEgrn(bot) {
   async function poll() {
     if (!configured() || polling) return;
     polling = true;
+    const finish = monitor?.begin('egrn');
+    let ok = false;
     try {
       await ensureTables();
-      await pollOrders();
+      ok = (await pollOrders()) !== false;
     } catch (e) {
       console.error('egrn poll:', e.message);
-    } finally { polling = false; }
+    } finally { polling = false; finish?.(ok); }
   }
 
   async function pollOrders(onlyId) {
@@ -969,7 +971,7 @@ function setupEgrn(bot) {
     try {
       rows = (await pool.query("SELECT * FROM egrn_orders WHERE status IN ('ordered','done') AND files_sent = 0 AND (processing_until IS NULL OR processing_until<=NOW()) AND (retry_at IS NULL OR retry_at <= NOW()) AND ((status='ordered' AND created_at > NOW() - INTERVAL '" + MAX_POLL_HOURS + " hours') OR (status='done' AND created_at > NOW() - INTERVAL '30 days'))" +
         (onlyId ? ' AND id=$1' : '') + ' ORDER BY updated_at NULLS FIRST,id LIMIT 20', onlyId ? [onlyId] : undefined)).rows;
-    } catch (e) { return console.error('egrn poll:', e.message); }
+    } catch (e) { console.error('egrn poll:', e.message); return false; }
     for (const candidate of rows) {
       const o = await claimDelivery(candidate.id);
       if (!o) continue;

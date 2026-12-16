@@ -48,7 +48,9 @@ test('migration and session persistence, expiry, touch and logout in PostgreSQL'
       const upgraded = (await db.query('SELECT data,checklist_revision,decision_reminder_delivery FROM cases WHERE id=1')).rows[0];
       assert.deepEqual(upgraded.data, { answer: 'kept' }); assert.equal(upgraded.checklist_revision, 0);
       assert.deepEqual(upgraded.decision_reminder_delivery, {});
+      assert.deepEqual((await db.query('SELECT stage_history FROM cases WHERE id=1')).rows[0].stage_history, []);
       assert.deepEqual((await db.query('SELECT delivery FROM case_reminders WHERE id=1')).rows[0].delivery, {});
+      assert.equal((await db.query('SELECT deadline FROM case_reminders WHERE id=1')).rows[0].deadline, null);
       assert.deepEqual((await db.query('SELECT request_id,request_signature FROM case_reminders WHERE id=1')).rows[0],{request_id:null,request_signature:null});
       await db.exec("INSERT INTO case_reminders(id,case_id,created_by,request_id,request_signature) VALUES(2,1,808,'00000000-0000-4000-8000-000000000001','original')");
       await assert.rejects(db.exec("INSERT INTO case_reminders(id,case_id,created_by,request_id,request_signature) VALUES(3,1,808,'00000000-0000-4000-8000-000000000001','duplicate')"),error=>error.code==='23505');

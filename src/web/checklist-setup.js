@@ -2,6 +2,7 @@
 
 const { checklistExists, exactChecklist, CHECKLIST_PROFILE, STAGES } = require('../checklists');
 const { canAccessCase, canManageCases } = require('./auth');
+const { restorePlan } = require('./checklist-client-actions');
 
 function fail(status, code, message) {
   throw Object.assign(new Error(message), { status, code });
@@ -120,16 +121,21 @@ function clientActions(actorId) {
     return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' + hex.slice(20);
   }
   // Keep the same signed launch context when opening documents in Telegram.
-  const url = new URL(documents.href, location.href), launch = new URLSearchParams(location.search);
-  if (launch.has('u') && launch.has('k')) { url.searchParams.set('u', launch.get('u')); url.searchParams.set('k', launch.get('k')); }
-  url.hash = location.hash; documents.href = url.href;
+  if (documents) {
+    const url = new URL(documents.href, location.href), launch = new URLSearchParams(location.search);
+    if (launch.has('u') && launch.has('k')) { url.searchParams.set('u', launch.get('u')); url.searchParams.set('k', launch.get('k')); }
+    url.hash = location.hash; documents.href = url.href;
+  }
   function ask(action) {
     if (busy) return;
     selected = pending?.action || action;
+    const due = root.dataset.restoreDue;
     description.textContent = selected === 'archive_client'
       ? 'Клиент исчезнет из активного списка и расчёта нагрузки юриста. Документы, заметки и история сохранятся. Клиента можно будет вернуть в работу.'
-      : 'Клиент снова появится в активном списке и расчёте нагрузки юриста. Документы, заметки и история сохранятся.';
-    confirm.textContent = pending ? 'Проверить результат' : selected === 'archive_client' ? 'Убрать в архив' : 'Вернуть в работу';
+      : 'Клиент вернётся на этап «' + root.dataset.restoreStage + '». Бот возобновит активные напоминания.' +
+        (due ? ' Проверьте срок решения — ' + due.split('-').reverse().join('.') + '. Если он прошёл, бот напомнит в ближайшую рабочую рассылку.' : '');
+    confirm.textContent = pending ? 'Проверить результат' : selected === 'archive_client' ? 'Убрать в архив' :
+      due ? 'Подтвердить срок и вернуть' : 'Вернуть в работу';
     cancel.textContent = pending ? 'Позже' : 'Отмена'; panel.hidden = false; confirm.focus();
   }
   if (archive) archive.onclick = () => ask('archive_client');
@@ -139,7 +145,11 @@ function clientActions(actorId) {
   refresh.onclick = () => { if (busy) return; remember(null); location.reload(); };
   confirm.onclick = async () => {
     if (busy || !actions.includes(selected)) return;
-    if (!pending) remember({ action: selected, expectedRevision: revision, request_id: uuid() });
+    if (!pending) {
+      const request = { action: selected, expectedRevision: revision, request_id: uuid() };
+      if (selected === 'restore_client' && root.dataset.restoreDue) request.confirmedDecisionDue = root.dataset.restoreDue;
+      remember(request);
+    }
     busy = true; root.setAttribute('aria-busy', 'true');
     for (const button of [archive, restore, retry, refresh, confirm, cancel]) if (button) button.disabled = true;
     status.textContent = 'Проверяю результат…'; refresh.hidden = true;
@@ -172,8 +182,36 @@ function clientActions(actorId) {
   if (pending) status.textContent = 'Есть действие без подтверждённого результата. Нажмите «Проверить результат».';
 }
 
+const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+
+function actionPanel(client, includeDocuments = true) {
+  const stage = STAGES.includes(client.data?._stage) ? client.data._stage : 'Сбор документов';
+  const archived = stage === 'Архив', plan = restorePlan(client);
+  return '<section class="case-section" id="case-actions" data-case-id="' + esc(client.id) + '" data-revision="' + esc(Number(client.checklist_revision) || 0) +
+    '" data-stage="' + esc(stage) + '" data-restore-stage="' + esc(plan.stage) + '" data-restore-due="' + esc(plan.due) + '">' +
+    (includeDocuments ? '<h2>Действия с клиентом</h2>' : '<h2>Клиент в архиве</h2><p>Чек-лист доступен для чтения. Напоминания приостановлены.</p>') +
+    '<div class="case-controls">' +
+    (includeDocuments ? '<a id="case-documents" href="/handoff?case_id=' + esc(client.id) + '&amp;view=documents">Документы клиента</a>' : '') +
+    '<button type="button" class="danger" id="case-archive"' + (archived ? ' hidden' : '') + '>Убрать в архив</button><button type="button" class="primary" id="case-restore"' + (!archived ? ' hidden' : '') + '>Вернуть в работу</button>' +
+    '<button type="button" class="secondary" id="case-action-retry" hidden>Проверить результат</button></div>' +
+    '<div id="case-action-confirmation" hidden><p id="case-action-description"></p><div class="case-controls"><button type="button" class="primary" id="case-action-confirm">Подтвердить</button><button type="button" class="secondary" id="case-action-cancel">Отмена</button></div></div>' +
+    '<div id="case-action-status" role="status" aria-live="polite"></div><div class="case-controls"><button type="button" class="secondary" id="case-action-refresh" hidden>Открыть актуальную карточку</button></div></section>';
+}
+
+function historyPanel(client) {
+  const events = Array.isArray(client.stage_history) ? client.stage_history : [];
+  const rows = events.slice().reverse().map(event => {
+    const when = new Date(event.at).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' });
+    const source = event.source === 'checklist' ? 'чек-лист' : 'карточка';
+    return '<li data-revision="' + esc(event.revision) + '"><strong>' + esc(event.from_stage) + ' → ' + esc(event.to_stage) +
+      '</strong><br><small>' + esc(when) + ' мск · ' + esc(event.name || 'Сотрудник') + ' · ' + source + '</small></li>';
+  }).join('');
+  return '<details id="case-history" class="case-section" style="overflow-wrap:anywhere"' + (rows ? '' : ' hidden') + '>' +
+    '<summary style="cursor:pointer;font-weight:600">История этапов</summary><ol style="list-style:none;padding:0;display:grid;gap:12px;margin:12px 0 0">' +
+    rows + '</ol></details>';
+}
+
 function setupPage(client, actorId) {
-  const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
   const labels = { region: 'Регион', kind: 'Тип объекта', service: 'Услуга' };
   const names = { 'МСК': 'Москва', 'МО': 'Московская область', 'СПб': 'Санкт-Петербург' };
   const stage = STAGES.includes(client.data?._stage) ? client.data._stage : 'Сбор документов';
@@ -188,12 +226,7 @@ function setupPage(client, actorId) {
     return '<label for="setup-' + field + '">' + labels[field] + '</label><select id="setup-' + field + '" required' + (known ? ' disabled' : '') + '>' +
       '<option value="" disabled' + (!known ? ' selected' : '') + '>Выберите…</option>' + values.map(value => '<option value="' + esc(value) + '"' + (client[field] === value ? ' selected' : '') + '>' + esc(names[value] || value) + '</option>').join('') + '</select>';
   }).join('');
-  const management = '<section class="case-section" id="case-actions" data-case-id="' + esc(client.id) + '" data-revision="' + esc(Number(client.checklist_revision) || 0) + '" data-stage="' + esc(stage) + '"><h2>Действия с клиентом</h2><div class="case-controls">' +
-    '<a id="case-documents" href="/handoff?case_id=' + esc(client.id) + '&amp;view=documents">Документы клиента</a>' +
-    '<button type="button" class="danger" id="case-archive"' + (archived ? ' hidden' : '') + '>Убрать в архив</button><button type="button" class="primary" id="case-restore"' + (!archived ? ' hidden' : '') + '>Вернуть в работу</button>' +
-    '<button type="button" class="secondary" id="case-action-retry" hidden>Проверить результат</button></div>' +
-    '<div id="case-action-confirmation" hidden><p id="case-action-description"></p><div class="case-controls"><button type="button" class="primary" id="case-action-confirm">Подтвердить</button><button type="button" class="secondary" id="case-action-cancel">Отмена</button></div></div>' +
-    '<div id="case-action-status" role="status" aria-live="polite"></div><div class="case-controls"><button type="button" class="secondary" id="case-action-refresh" hidden>Открыть актуальную карточку</button></div></section>' +
+  const management = actionPanel(client) + historyPanel(client) +
     '<section class="case-section" id="rework-panel" aria-labelledby="rework-title" hidden><h2 id="rework-title">Доработка заявки</h2><div id="rework-state" role="status" aria-live="polite"></div><div id="rework-content"></div></section>';
   return '<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">' +
     '<title>Карточка клиента</title><script async src="https://telegram.org/js/telegram-web-app.js"></script><script>' + require('./auth').clientScript() + '</script><style>' +
@@ -217,4 +250,4 @@ function setupPage(client, actorId) {
     '</main><script>(' + setupClient.toString() + ')();(' + clientActions.toString() + ')(' + JSON.stringify(String(actorId || '')) + ');(' + require('./case-rework-ui').toString() + ')(' + JSON.stringify(Number(client.id)) + ',' + JSON.stringify(String(actorId || '')) + ');</script></body></html>';
 }
 
-module.exports = { createChecklistSetupService, setupPage };
+module.exports = { createChecklistSetupService, setupPage, clientActions, actionPanel, historyPanel };

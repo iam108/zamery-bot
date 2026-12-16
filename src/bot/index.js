@@ -6,13 +6,17 @@ const { loadOrderReportLink } = require('../web/order-report-link');
 const { withOrderDeliveryLock } = require('../db/order-delivery-lock');
 const { approvalKeyboard, createStaffApprovalHandler } = require('./staff-approval');
 
-function setupBot() {
+function setupBot(monitor) {
   const bot = new Telegraf(process.env.BOT_TOKEN);
   const GROUP_ID = process.env.GROUP_CHAT_ID;
   const WEBAPP_URL = process.env.WEBAPP_URL;
-  require('../web/handoff').setupReportsBot(bot);
-  require('./egrn').setupEgrn(bot);
   const pool = require('../db/pool');
+  // Match before the free-text cadastral-number prompt.
+  const systemStatus = ctx => require('./system-status').showStatus(ctx, { pool, monitor });
+  bot.command('system', systemStatus);
+  bot.hears('🩺 Состояние системы', systemStatus);
+  require('../web/handoff').setupReportsBot(bot);
+  require('./egrn').setupEgrn(bot, monitor);
   require('./report-link-admin').setupReportLinkAdmin(bot, { pool });
   require('./order-delivery-admin').setupOrderDeliveryAdmin(bot, { pool });
   require('./handoff-status-admin').setupHandoffStatusAdmin(bot, { pool });
@@ -94,6 +98,7 @@ function setupBot() {
       kb.unshift([createClientBtn]);
       kb.splice(kb.length - 1, 0, [handoffBtn]);
     }
+    if (adminIds().includes(String(ctx.from.id))) kb.push(['🩺 Состояние системы']);
     const pending = me.requested_role && me.requested_role !== me.role ? '\n⏳ Запрос на роль «' + ROLES[me.requested_role] + '» ждёт одобрения.' : '';
     await ctx.reply('👋 ' + me.name + ' (' + ROLES[me.role] + ')' + pending + '\n\nВыбери действие:', Markup.keyboard(kb).resize());
   });

@@ -73,6 +73,14 @@ async function fixture(run,options={}) {
       async prefill(query,actor=808){let result,status=200;await routes.get('GET /api/handoff/prefill')({query,tgUser:{id:actor},staff:{name:'Сотрудник',role:actor===101?'manager':'lawyer',approved:true}},{json(value){result=value;},status(value){status=value;return this;}});return{status,result};},
       async requestDocuments(){let result,status=200;await routes.get('POST /api/checklist/request')({body:{case_id:17,missing:['Synthetic required document']},tgUser:{id:808},staff:{name:'Тестовый юрист',role:'lawyer',approved:true}},{json(value){result=value;},status(value){status=value;return this;}});return{status,result};},
       async createReminder(actor={id:808,role:'lawyer'},extra={}){let result,status=200;await routes.get('POST /api/checklist/reminders')({body:{case_id:17,date:'2026-11-12',text:'Synthetic reminder',request_id:randomUUID(),...extra},tgUser:{id:actor.id},staff:{name:'Тестовый сотрудник',role:actor.role,approved:true}},{json(value){result=value;},status(value){status=value;return this;}});return{status,result};},
+      async editDeadline(id,extra={},actor=808) {
+        let result,status=200;
+        await routes.get('POST /api/checklist/reminders')({
+          body:{action:'deadline',id,case_id:17,deadline:'2026-11-18',expectedDeadline:null,...extra},
+          tgUser:{id:actor},
+        }, {json(value){result=value;},status(value){status=value;return this;}});
+        return {status,result};
+      },
       async save(data, extra = {}) {
         const { result, status } = await rawSave(data, extra);
         assert.equal(status, 200); assert.equal(result?.ok, true, result?.error); return result;
@@ -101,6 +109,75 @@ test('reminder creation retains current assigned lawyer, manager and approved co
   try{for(const actor of [{id:808,role:'lawyer'},{id:101,role:'manager'},{id:999,role:'auditor'}]){const response=await h.createReminder(actor);assert.equal(response.status,200);assert.equal(response.result.ok,true);assert.ok(Number(response.result.id)>0);}
     assert.equal((await h.db.query('SELECT * FROM case_reminders')).rows.length,3);assert.equal(h.telegram.length,0);
   }finally{if(before===undefined)delete process.env.ADMIN_TG_IDS;else process.env.ADMIN_TG_IDS=before;}
+}));
+
+test('a calendar deadline is optional, cannot precede notification, and participates in the durable save identity',pg,()=>fixture(async h=>{
+  await h.seed({});
+  for (const deadline of ['2026-11-11', '2027-02-29', '2026-11-13T00:00:00Z', ['2026-11-13'], true]) {
+    assert.equal((await h.createReminder(undefined,{deadline})).status,400);
+  }
+  const request_id=randomUUID(), deadline='2026-11-30';
+  const created=await h.createReminder(undefined,{request_id,deadline});
+  assert.equal(created.status,200);
+  assert.equal((await h.createReminder(undefined,{request_id,deadline})).result.replayed,true);
+  for (const changed of [null,'2026-11-14']) {
+    assert.equal((await h.createReminder(undefined,{request_id,deadline:changed})).result.code,'REMINDER_REQUEST_CHANGED');
+  }
+  assert.equal((await h.createReminder(undefined,{deadline:'2026-11-12'})).status,200);
+  const legacy=randomUUID();
+  assert.equal((await h.createReminder(undefined,{request_id:legacy})).status,200);
+  assert.equal((await h.createReminder(undefined,{request_id:legacy,deadline:null})).result.replayed,true);
+  const rows=(await h.db.query("SELECT remind_on::text AS day,deadline::text AS deadline,request_signature FROM case_reminders ORDER BY id")).rows;
+  assert.deepEqual(rows.map(r=>[r.day,r.deadline]),[['2026-11-12',deadline],['2026-11-12','2026-11-12'],['2026-11-12',null]]);
+  assert.equal(rows[2].request_signature,require('node:crypto').createHash('sha256').update(JSON.stringify(['2026-11-12','Synthetic reminder'])).digest('hex'));
+}));
+
+test('setting, clearing and retrying an existing deadline preserves reminder receipts, creation identity and schedule',pg,()=>fixture(async h=>{
+  await h.seed({});
+  const request_id=randomUUID();
+  const created=await h.createReminder({id:101,role:'manager'},{request_id}),id=created.result.id;
+  await h.db.query('UPDATE case_reminders SET sent_at=NOW(),delivery=$1 WHERE id=$2',[{808:901,101:902},id]);
+  const read=async()=> (await h.db.query('SELECT *,deadline::text AS deadline FROM case_reminders WHERE id=$1',[id])).rows[0];
+  const initial=await read();
+  for(const body of [{deadline:'2026-11-01'},{deadline:'2026-11-31'},{expectedDeadline:undefined},{deadline:undefined},{deadline:false},{id:null}]) {
+    assert.equal((await h.editDeadline(id,body)).status,400);
+  }
+  assert.equal((await h.editDeadline(id,{case_id:18})).status,403);
+  assert.equal((await h.editDeadline(id,{},102)).status,403,'Unrelated manager');
+  assert.equal((await h.editDeadline(id,{},909)).status,403,'Unassigned lawyer');
+  assert.equal((await h.editDeadline(id,{},101)).status,200,'Authorized creator');
+  assert.equal((await h.editDeadline(id)).status,200,'Idempotent repeat by the assigned lawyer');
+  assert.equal((await h.editDeadline(id,{deadline:null})).status,409,'Stale clear');
+  assert.equal((await h.editDeadline(id,{deadline:'2026-11-19'})).status,409,'Stale update');
+  assert.deepEqual(await read(),{...initial,deadline:'2026-11-18'});
+  const replay=await h.createReminder({id:101,role:'manager'},{request_id});
+  assert.equal(replay.result.id,id);assert.equal(replay.result.deadline,'2026-11-18');
+  assert.equal((await h.editDeadline(id,{expectedDeadline:'2026-11-18',deadline:null})).status,200);
+  assert.deepEqual(await read(),initial);assert.equal(h.telegram.length,0);
+}));
+
+test('editing a deadline requires an active reminder and current case access in the locked write',pg,()=>fixture(async h=>{
+  await h.seed({});
+  const id=(await h.createReminder()).result.id;
+  for (const sql of [
+    'UPDATE staff SET approved=false WHERE tg_id=808',
+    "UPDATE staff SET role='auditor' WHERE tg_id=808",
+    'UPDATE cases SET lawyer_tg_id=909 WHERE id=17',
+    "UPDATE cases SET data='{\"_stage\":\"Архив\"}' WHERE id=17",
+    'UPDATE case_reminders SET done=true',
+  ]) {
+    h.interleaveReminder(db=>db.exec(sql));
+    assert.equal((await h.editDeadline(id)).status,403,sql);
+    assert.equal((await h.db.query('SELECT deadline FROM case_reminders WHERE id=$1',[id])).rows[0].deadline,null);
+  }
+}));
+
+test('a reminder cannot be created after the case is archived during an ongoing request',pg,()=>fixture(async h=>{
+  await h.seed({});
+  // Model a committed archive observed by the final assignment and stage check.
+  h.interleaveReminder(db=>db.exec("UPDATE cases SET data='{\"_stage\":\"Архив\"}' WHERE id=17"));
+  assert.equal((await h.createReminder()).result.code,'CASE_ARCHIVED');
+  assert.equal((await h.db.query('SELECT * FROM case_reminders')).rows.length,0);
 }));
 
 test('reminder creation retries an accepted request exactly once and rejects changed intent for the same case and author',pg,()=>fixture(async h=>{

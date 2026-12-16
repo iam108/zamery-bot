@@ -69,3 +69,56 @@ test('a stale management page asks for refresh after a conflict instead of silen
     await p.locator('#case-archive').click();await p.locator('#case-action-confirm').click();await p.locator('#case-action-refresh').waitFor();assert.match(await p.locator('#case-action-status').innerText(),/Карточка изменилась|Версия карточки/);assert.equal((await row(c.id)).checklist_revision,8);await p.locator('#case-action-refresh').click();await p.locator('#case-restore').waitFor();assert.equal(await p.locator('#case-stage').innerText(),'Архив');assert.equal((await row(c.id)).checklist_revision,8);await checkVisit(visit);
   }finally{await visit?.context.close();}
 });
+
+test('the mobile checklist confirms archive, displays immutable history and requires explicit confirmation of the displayed decision deadline', {timeout: 60000}, async () => {
+  const c = await seed({ key: 'MSK_OBSH', region: 'МСК', kind: 'Общепит', service: 'Получение' });
+  const visit = await openPage(browser, service, LAWYER, { pathname: '/checklist?case_id=' + c.id, mobile: true });
+  const p = visit.page;
+  try {
+    await p.locator('#g-stage').waitFor();
+    await p.locator('#g-stage').getByRole('button', { name: 'Архив', exact: true }).click();
+    await p.locator('#archive-prompt').getByText('Отмена', { exact: true }).click();
+    assert.equal((await row(c.id)).data._stage, 'Подано');
+    await p.locator('#lawyer-note').fill('Новая заметка перед архивом');
+    await p.locator('#g-stage').getByRole('button', { name: 'Архив', exact: true }).click();
+    await p.locator('#archive-prompt').getByText('Убрать в архив', { exact: true }).click();
+    await p.locator('#case-restore').waitFor();
+    const archived = await row(c.id);
+    assert.equal(archived.data._stage, 'Архив');
+    assert.equal(archived.data._comment, 'Новая заметка перед архивом');
+    assert.equal(archived.stage_history.length, 1);
+    assert.equal(await p.locator('#list .sg:not(:disabled)').count(), 0);
+    assert.equal(await p.locator('#lawyer-note').isEditable(), false);
+    assert.equal(await p.locator('#g-stage button.sg').count(), 0);
+    assert.equal(await p.locator('#g-rem .remadd').count(), 0);
+    await p.locator('#case-history summary').click();
+    assert.match(await p.locator('#case-history').innerText(), /Подано → Архив/);
+    const staleKey = 'zamery_cl_' + c.id;
+    await p.evaluate(key => localStorage.setItem(key, JSON.stringify({
+      d: { _stage: 'Подано', _comment: 'Черновик до архивирования' }, t: Date.now(), revision: 7
+    })), staleKey);
+    await p.reload();
+    await p.locator('#case-restore').waitFor();
+    assert.equal(await p.locator('#lawyer-note').inputValue(), 'Новая заметка перед архивом');
+    assert.ok(await p.evaluate(key => localStorage.getItem(key), staleKey));
+    await p.evaluate(key => localStorage.removeItem(key), staleKey);
+    await p.locator('#case-restore').click();
+    assert.ok((await p.locator('#case-action-description').innerText()).includes(archived.data._decisionDue.split('-').reverse().join('.')));
+    assert.equal(await p.locator('#case-action-confirm').innerText(), 'Подтвердить срок и вернуть');
+    await p.locator('#case-action-cancel').click();
+    assert.equal((await row(c.id)).data._stage, 'Архив');
+    await p.locator('#case-restore').click();
+    await p.locator('#case-action-confirm').click();
+    await p.locator('#g-stage .sg.on').waitFor();
+    assert.equal(await p.locator('#g-stage .sg.on').innerText(), 'Подано');
+    assert.equal(await p.locator('#lawyer-note').isEditable(), true);
+    assert.equal(await p.locator('#case-history li').count(), 2);
+    await p.locator('#g-stage').getByRole('button', {name:'Решение получено', exact:true}).click();
+    await p.locator('#st').click();
+    await p.locator('#case-history li').nth(2).waitFor({ state: 'attached' });
+    assert.match(await p.locator('#case-history li').first().textContent(), /Подано → Решение получено/);
+    assert.equal(await p.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true);
+    assert.deepEqual(visit.errors, []);
+    assert.deepEqual(visit.blocked, []);
+  } finally { await visit.context.close(); }
+});

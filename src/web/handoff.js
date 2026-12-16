@@ -44,6 +44,7 @@ function ensureTables() {
     );
     ALTER TABLE cases ADD COLUMN IF NOT EXISTS contacts JSONB DEFAULT '[]';
     ALTER TABLE cases ADD COLUMN IF NOT EXISTS checklist_revision INT NOT NULL DEFAULT 0;
+    ALTER TABLE cases ADD COLUMN IF NOT EXISTS stage_history JSONB NOT NULL DEFAULT '[]';
   `).catch(function (error) { handoffTablesReady = null; throw error; });
   return handoffTablesReady;
 }
@@ -828,6 +829,7 @@ function ensureDeadlines() {
       done         BOOLEAN DEFAULT false,
       created_at   TIMESTAMPTZ DEFAULT NOW()
     );
+    ALTER TABLE case_reminders ADD COLUMN IF NOT EXISTS deadline DATE;
     ALTER TABLE case_reminders ADD COLUMN IF NOT EXISTS delivery JSONB NOT NULL DEFAULT '{}';
     ALTER TABLE case_reminders ADD COLUMN IF NOT EXISTS request_id UUID;
     ALTER TABLE case_reminders ADD COLUMN IF NOT EXISTS request_signature TEXT;
@@ -852,9 +854,10 @@ async function sendCaseReminders(bot) {
       var locked = (await client.query('SELECT * FROM case_reminders WHERE id=$1 AND done=false AND sent_at IS NULL', [rows[i].id])).rows[0];
       if (!locked) continue;
       var r = Object.assign({}, rows[i], locked);
-      var due = storedDate(r.remind_on);
+      var due = storedDate(r.remind_on), deadline = storedDate(r.deadline);
       var text = '⏰ <b>Напоминание</b>\n🏢 ' + esc(r.org) + (r.inn ? ' · ИНН ' + esc(r.inn) : '') + '\n\n' + esc(r.text) +
-        '\n\n<i>' + (due < today ? 'на ' + ruDate(due) + ' · ' : '') + 'поставил(а) ' + esc(r.created_name || '') + '</i>';
+        '\n\n' + (deadline ? '<b>Выполнить до ' + ruDate(deadline) + '</b>' + (deadline < today ? ' · срок прошёл' : deadline === today ? ' · сегодня' : '') : 'Без срока выполнения') +
+        '\n<i>Напоминание на ' + ruDate(due) + (r.created_name ? ' · ' + esc(r.created_name) : '') + '</i>';
       var kb = { inline_keyboard: [[
         { text: '📋 Открыть чек-лист', web_app: { url: process.env.WEBAPP_URL + '/checklist?case_id=' + r.case_id } },
         { text: '✅ Сделано', callback_data: 'rmd:' + r.id }
@@ -999,11 +1002,14 @@ async function sendDecisionReminders(bot) {
   }
 }
 
-function startDecisionReminders(bot) {
+function startDecisionReminders(bot, monitor) {
   ensureTables().then(ensureDeadlines).catch(function (e) { console.error('deadline columns:', e.message); });
   async function tick() {
-    try { await sendCaseReminders(bot); } catch (e) { console.error('case reminders:', e.message); }
-    try { await sendDecisionReminders(bot); } catch (e) { console.error('decision reminders:', e.message); }
+    const finish = monitor?.begin('reminders');
+    let ok = true;
+    try { await sendCaseReminders(bot); } catch (e) { ok = false; console.error('case reminders:', e.message); }
+    try { await sendDecisionReminders(bot); } catch (e) { ok = false; console.error('decision reminders:', e.message); }
+    finish?.(ok);
   }
   setTimeout(tick, 60 * 1000);
   setInterval(tick, 10 * 60 * 1000);
@@ -1329,10 +1335,10 @@ function checklistBoot(caseId) {
   return require('./checklist-boot').page(caseId);
 }
 
-function setupHandoff(app) {
+function setupHandoff(app, monitor) {
   ensureTables().catch(function (e) { console.error('handoff tables error:', e.message); });
   const bot = require('../bot/instance');
-  startDecisionReminders(bot);
+  startDecisionReminders(bot, monitor);
   const WEBAPP_URL = process.env.WEBAPP_URL;
   let checklistSetup;
   function getChecklistSetup() {
@@ -1499,11 +1505,20 @@ function setupHandoff(app) {
           END,
           checklist_revision=checklist_revision + CASE WHEN
             (data - '_handoff' - '_workspaceNote' - '_comment' - '_lastClientAction') = ($1::jsonb - '_handoff' - '_workspaceNote' - '_comment' - '_lastClientAction') THEN 0 ELSE 1 END,
+          stage_history=CASE WHEN COALESCE(NULLIF(data->>'_stage',''),'Сбор документов') =
+              COALESCE(NULLIF($1::jsonb->>'_stage',''),'Сбор документов') THEN stage_history
+            ELSE stage_history || jsonb_build_array(jsonb_build_object(
+              'from_stage',COALESCE(NULLIF(data->>'_stage',''),'Сбор документов'),
+              'to_stage',COALESCE(NULLIF($1::jsonb->>'_stage',''),'Сбор документов'),
+              'actor',$11::bigint::text,'name',(SELECT name FROM staff WHERE tg_id=$11),
+              'source','checklist','at',clock_timestamp(),'revision',checklist_revision+1,
+              'decision_due',$10::date)) END,
           done=$2, total=$3, completed_at=` + (nowDone ? 'COALESCE(completed_at, NOW())' : 'NULL') + `,
           submitted_on=$9::date, decision_due=$10::date,
           reminded_on=CASE WHEN decision_due IS DISTINCT FROM $10::date THEN NULL ELSE reminded_on END
           FROM checklist_before
           WHERE id=$4 AND checklist_before.prior_id=cases.id
+          AND COALESCE(data->>'_stage','') <> 'Архив'
           AND EXISTS (SELECT 1 FROM staff current_actor WHERE current_actor.tg_id=$11 AND current_actor.approved IS TRUE
             AND (current_actor.role='manager' OR $12::boolean OR current_actor.role='lawyer' AND cases.lawyer_tg_id=current_actor.tg_id))
           AND (checklist_revision=$8 OR
@@ -1514,6 +1529,7 @@ function setupHandoff(app) {
             OR ($6::text IS NULL AND (NOT COALESCE(data ? '_workspaceNote', false) OR NOT ($1::jsonb ? '_comment')))
           )
           RETURNING COALESCE(data ->> '_comment', '') AS note, checklist_revision,
+            (stage_history -> -1) - 'actor' AS latest_stage_event,
             checklist_before.prior_data AS previous_data,checklist_before.prior_completed_at AS previous_completed_at`,
         [data, done, total, id, preserveNote, expectedNote, requestedNote, expectedRevision, subOn, due,req.tgUser.id,canManageCases({approved:true,role:'auditor'},req.tgUser.id)]
       )).rows[0];
@@ -1521,6 +1537,13 @@ function setupHandoff(app) {
         var latest = (await pool.query("SELECT to_jsonb(c) AS access_case, actor.tg_id,actor.role,actor.approved,COALESCE(c.data ->> '_comment', '') AS note, c.checklist_revision, (c.data - '_handoff' - '_workspaceNote' - '_comment' - '_lastClientAction') IS DISTINCT FROM ($2::jsonb - '_handoff' - '_workspaceNote' - '_comment' - '_lastClientAction') AS checklist_changed FROM cases c LEFT JOIN staff actor ON actor.tg_id=$3 WHERE c.id=$1", [id, data,req.tgUser.id])).rows[0];
         if (!latest) return res.status(404).json({ ok: false, error: 'Клиент не найден' });
         if(!canAccessCase(latest,req.tgUser.id,latest.access_case))return res.status(403).json({ok:false,code:'CASE_FORBIDDEN',error:'Этот клиент недоступен вашему аккаунту.'});
+        if (latest.access_case?.data?._stage === 'Архив') {
+          // A lost response to an archive save is safe to acknowledge, never to rewrite.
+          if (!latest.checklist_changed && latest.note === requestedNote && Number(latest.checklist_revision) === expectedRevision + 1)
+            return res.json({ ok: true, note: latest.note, revision: Number(latest.checklist_revision), replayed: true });
+          return res.status(409).json({ ok: false, code: 'checklist_conflict', revision: Number(latest.checklist_revision),
+            error: 'Клиент в архиве. Откройте актуальную карточку и подтвердите возврат в работу.' });
+        }
         var checklistConflict = latest.checklist_changed && Number(latest.checklist_revision) !== expectedRevision;
         return res.status(409).json({
           ok: false, code: checklistConflict ? 'checklist_conflict' : 'note_conflict', note: latest.note,
@@ -1556,7 +1579,8 @@ function setupHandoff(app) {
       if (nowDone && !saved.previous_completed_at && CLIENTS) {
         await bot.telegram.sendMessage(CLIENTS, '✅ <b>Чек-лист выполнен</b>\n🏢 ' + esc(c.org) + '\n⚖️ ' + esc(c.lawyer_name) + '\n#заявка' + c.id, { parse_mode: 'HTML' });
       }
-      res.json({ ok: true, note: saved.note, revision: Number(saved.checklist_revision), submittedOn: data._submittedOn || null, decisionDue: data._decisionDue || null });
+      res.json({ ok: true, note: saved.note, revision: Number(saved.checklist_revision), submittedOn: data._submittedOn || null, decisionDue: data._decisionDue || null,
+        stageEvent: saved.latest_stage_event || null });
     } catch (e) { console.error(e); res.json({ ok: false, error: e.message }); }
   });
 
@@ -1567,6 +1591,7 @@ function setupHandoff(app) {
       await ensureTables(); await ensureDeadlines();
       var c = (await pool.query('SELECT * FROM cases WHERE id=$1', [parseInt(req.body.case_id)])).rows[0];
       if (!requireCase(req, res, c)) return;
+      if (c.data?._stage === 'Архив') return res.status(409).json({ ok: false, code: 'CHECKLIST_CASE_ARCHIVED', error: 'Для запроса документов сначала верните клиента в работу.' });
       var list = (req.body.missing || []).map(function (x) { return String(x).slice(0, 200); }).slice(0, 40);
       if (!list.length) return res.json({ ok: false, error: 'Список пуст' });
       var msg = '📨 <b>Запросить документы у клиента</b>\n🏢 ' + esc(c.org) + (c.inn ? ' · ИНН ' + esc(c.inn) : '') + '\n\n' +
@@ -1626,7 +1651,7 @@ function setupHandoff(app) {
       await ensureTables(); await ensureDeadlines();
       var client = (await pool.query('SELECT * FROM cases WHERE id=$1', [parseInt(req.query.case_id) || 0])).rows[0];
       if (!requireCase(req, res, client)) return;
-      var rows = (await pool.query('SELECT id, remind_on, text, created_name, sent_at, delivery, created_by, created_at FROM case_reminders WHERE case_id=$1 AND done = false ORDER BY remind_on, id', [parseInt(req.query.case_id) || 0])).rows;
+      var rows = (await pool.query('SELECT id, remind_on, deadline, text, created_name, sent_at, delivery, created_by, created_at FROM case_reminders WHERE case_id=$1 AND done = false ORDER BY remind_on, id', [parseInt(req.query.case_id) || 0])).rows;
       var delivery = require('./reminder-delivery');
       var recipients = require('./reminder-recipients');
       var checked = await recipients.loadRecipientAccess(pool, client, rows.map(r => r.created_by), Date.now());
@@ -1638,7 +1663,9 @@ function setupHandoff(app) {
         var wanted = recipients.recipientIds([client.lawyer_tg_id,r.created_by]);
         var currentAccess = Object.assign({}, access, { allowed: access.allowed.filter(id => wanted.includes(id)), next_at: reminderRetryAt(access.next_at,false) });
         var status = delivery.caseReminderStatus(r, client.lawyer_tg_id, Date.now(), when => reminderRetryAt(when,false), currentAccess);
-        return { id: r.id, date: storedDate(r.remind_on), text: r.text, by: r.created_name, sent: status.state === 'confirmed', deliveryStatus: status };
+        return { id: r.id, date: storedDate(r.remind_on), deadline: storedDate(r.deadline) || null,
+          canEditDeadline: recipients.canEditDeadline(req.staff, req.tgUser.id, client, r),
+          text: r.text, by: r.created_name, sent: status.state === 'confirmed', deliveryStatus: status };
       }) });
     } catch (e) { console.error(e); res.json({ ok: false, error: e.message }); }
   });
@@ -1646,32 +1673,50 @@ function setupHandoff(app) {
     var connection;
     try {
       await ensureTables(); await ensureDeadlines();
-      var id = parseInt(req.body.case_id) || 0, date = String(req.body.date || ''), text = String(req.body.text || '').trim().slice(0, 300);
+      // Use the existing authenticated checklist address for deadline-only updates.
+      if (req.body.action === 'deadline') {
+        if (![req.body.case_id,req.body.id].every(n => Number.isSafeInteger(n) && n > 0 && n <= 2147483647) ||
+            ![req.body.deadline,req.body.expectedDeadline].every(d => d === null || validCalendarDate(d) && !d.startsWith('0000-'))) {
+          return res.status(400).json({ok:false,error:'Проверьте номер напоминания и срок выполнения.'});
+        }
+        const change = await require('./reminder-recipients').setDeadline(pool,req.tgUser.id,req.body);
+        if (change.error) return res.status(change.status).json({ok:false,error:change.error});
+        return res.json({ok:true,id:change.id,deadline:change.deadline});
+      }
+      var id = parseInt(req.body.case_id) || 0, date = req.body.date, text = String(req.body.text || '').trim().slice(0, 300);
+      var deadline = req.body.deadline == null || req.body.deadline === '' ? null : req.body.deadline;
       var requestId = req.body.request_id;
       if (typeof requestId !== 'string' || !/^[a-f\d]{8}-[a-f\d]{4}-[1-8][a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(requestId))
         return res.status(409).json({ok:false,code:'REMINDER_REQUEST_REQUIRED',error:'Скопируйте текст напоминания и обновите форму перед сохранением.'});
-      if (!validCalendarDate(date)) return res.status(400).json({ ok: false, error: 'Укажите дату' });
+      if (!validCalendarDate(date) || date.startsWith('0000-')) return res.status(400).json({ ok: false, error: 'Укажите дату напоминания.' });
+      if (deadline !== null && (!validCalendarDate(deadline) || deadline < date))
+        return res.status(400).json({ ok: false, error: 'Срок выполнения должен совпадать с датой напоминания или быть позже.' });
       if (!text) return res.status(400).json({ ok: false, error: 'Напишите, о чём напомнить' });
       var client = (await pool.query('SELECT * FROM cases WHERE id=$1', [id])).rows[0];
       if (!requireCase(req, res, client)) return;
       connection = await pool.connect(); await connection.query('BEGIN');
       // Hold the current assignment and approval through the short mutation.
       // PostgreSQL rechecks rows if this read waits behind a role/owner change.
-      var actor = (await connection.query(`SELECT c.id,actor.name FROM cases c JOIN staff actor ON actor.tg_id=$2
+      var actor = (await connection.query(`SELECT c.id,actor.name,c.data->>'_stage' AS stage FROM cases c JOIN staff actor ON actor.tg_id=$2
         WHERE c.id=$1 AND actor.approved IS TRUE
           AND (actor.role='manager' OR $3::boolean OR actor.role='lawyer' AND c.lawyer_tg_id=actor.tg_id)
         FOR SHARE OF c,actor`, [id,req.tgUser.id,canManageCases({approved:true,role:'auditor'},req.tgUser.id)])).rows[0];
       if (!actor) { await connection.query('ROLLBACK'); return res.status(403).json({ok:false,code:'CASE_FORBIDDEN',error:'Этот клиент недоступен вашему аккаунту.'}); }
-      var signature = require('node:crypto').createHash('sha256').update(JSON.stringify([date,text])).digest('hex');
-      var r = (await connection.query(`INSERT INTO case_reminders(case_id,remind_on,text,created_by,created_name,request_id,request_signature)
-        VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(case_id,created_by,request_id) WHERE request_id IS NOT NULL DO NOTHING RETURNING id,done`,
-      [id,date,text,req.tgUser.id,actor.name,requestId.toLowerCase(),signature])).rows[0];
+      if (actor.stage === 'Архив') {
+        await connection.query('ROLLBACK');
+        return res.status(409).json({ok:false,code:'CASE_ARCHIVED',error:'Клиент в архиве. Сначала верните его в работу.'});
+      }
+      // Old retries without an explicit deadline must keep their original signature.
+      var signature = require('node:crypto').createHash('sha256').update(JSON.stringify(deadline ? [date,text,deadline] : [date,text])).digest('hex');
+      var r = (await connection.query(`INSERT INTO case_reminders(case_id,remind_on,text,created_by,created_name,request_id,request_signature,deadline)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(case_id,created_by,request_id) WHERE request_id IS NOT NULL DO NOTHING RETURNING id,done,to_char(deadline,'YYYY-MM-DD') AS deadline`,
+      [id,date,text,req.tgUser.id,actor.name,requestId.toLowerCase(),signature,deadline])).rows[0];
       var replayed = !r;
       if (!r) {
-        r = (await connection.query('SELECT id,request_signature,done FROM case_reminders WHERE case_id=$1 AND created_by=$2 AND request_id=$3',[id,req.tgUser.id,requestId.toLowerCase()])).rows[0];
+        r = (await connection.query("SELECT id,request_signature,done,to_char(deadline,'YYYY-MM-DD') AS deadline FROM case_reminders WHERE case_id=$1 AND created_by=$2 AND request_id=$3",[id,req.tgUser.id,requestId.toLowerCase()])).rows[0];
         if (!r || r.request_signature !== signature) { await connection.query('ROLLBACK'); return res.status(409).json({ok:false,code:'REMINDER_REQUEST_CHANGED',error:'Этот номер сохранения уже использован с другим напоминанием. Продолжите исходное сохранение без изменения текста и даты.'}); }
       }
-      await connection.query('COMMIT'); res.json({ ok: true, id: r.id, replayed, done: r.done === true });
+      await connection.query('COMMIT'); res.json({ ok: true, id: r.id, deadline: r.deadline, replayed, done: r.done === true });
     } catch (e) { if(connection)await connection.query('ROLLBACK').catch(()=>{});console.error(e);res.status(500).json({ok:false,error:'Не удалось подтвердить сохранение напоминания. Повторите проверку без изменения исходной отправки.'}); }
     finally {if(connection)connection.release();}
   });
@@ -2089,20 +2134,26 @@ function checklistClient() {
     : CASE.lawyer;
   var root = document.getElementById('list');
   var REM = null; // напоминания по клиенту (с сервера)
-  var REM_DRAFT = { text: '', date: null }, REM_PENDING = null, REM_ATTEMPT = null;
+  var REM_LOAD = 0;
+  var REM_DRAFT = { text: '', date: null, deadline: '' }, REM_PENDING = null, REM_ATTEMPT = null;
   var reminderDraftKey = 'zamery_reminder_' + CASE.id + '_' + String(CFG.viewer || '');
   var reminderUUID = /^[a-f\d]{8}-[a-f\d]{4}-[1-8][a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i;
   try {
     var reminderBackup = JSON.parse(localStorage.getItem(reminderDraftKey) || 'null');
     if (reminderBackup && typeof reminderBackup.draft?.text === 'string' && reminderBackup.draft.text.length <= 300 &&
-        (reminderBackup.draft.date === null || typeof reminderBackup.draft.date === 'string' && /^(?:\d{4}-\d{2}-\d{2})?$/.test(reminderBackup.draft.date))) REM_DRAFT = reminderBackup.draft;
+        (reminderBackup.draft.date === null || typeof reminderBackup.draft.date === 'string' && /^(?:\d{4}-\d{2}-\d{2})?$/.test(reminderBackup.draft.date)) &&
+        (reminderBackup.draft.deadline == null || typeof reminderBackup.draft.deadline === 'string' && /^(?:\d{4}-\d{2}-\d{2})?$/.test(reminderBackup.draft.deadline)))
+      REM_DRAFT = { text: reminderBackup.draft.text, date: reminderBackup.draft.date, deadline: reminderBackup.draft.deadline || '' };
     var remembered = reminderBackup?.attempt, original = remembered?.body;
     if (original && Number(original.case_id) === Number(CASE.id) && typeof original.request_id === 'string' && reminderUUID.test(original.request_id) &&
-        typeof original.text === 'string' && original.text.length > 0 && original.text.length <= 300 && typeof original.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(original.date))
+        typeof original.text === 'string' && original.text.length > 0 && original.text.length <= 300 && typeof original.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(original.date) &&
+        (original.deadline == null || typeof original.deadline === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(original.deadline))) {
       REM_ATTEMPT = { body: { case_id: CASE.id, request_id: original.request_id, text: original.text, date: original.date }, uncertain: remembered.uncertain === true };
+      if (original.deadline) REM_ATTEMPT.body.deadline = original.deadline;
+    }
   } catch (_) {}
   function backupReminder() {
-    try { if (REM_ATTEMPT || REM_DRAFT.text) localStorage.setItem(reminderDraftKey,JSON.stringify({draft:REM_DRAFT,attempt:REM_ATTEMPT})); else localStorage.removeItem(reminderDraftKey); } catch (_) {}
+    try { if (REM_ATTEMPT || REM_DRAFT.text || REM_DRAFT.deadline) localStorage.setItem(reminderDraftKey,JSON.stringify({draft:REM_DRAFT,attempt:REM_ATTEMPT})); else localStorage.removeItem(reminderDraftKey); } catch (_) {}
   }
   var DECISION_DELIVERY = null;
   var REM_PRESETS = [
@@ -2127,8 +2178,54 @@ function checklistClient() {
     return status.state === 'scheduled' ? 'запланировано на 9:00 МСК' : 'ожидает отправки';
   }
   function loadReminders() {
+    var generation = ++REM_LOAD;
     fetch('/api/checklist/reminders?case_id=' + CASE.id).then(function (r) { return r.json(); })
-      .then(function (j) { if (j.ok) { REM = j.items; DECISION_DELIVERY = j.decisionDeliveryStatus || null; render(); } }).catch(function () {});
+      .then(function (j) { if (j.ok && generation === REM_LOAD) { REM = j.items; DECISION_DELIVERY = j.decisionDeliveryStatus || null; render(); } }).catch(function () {});
+  }
+
+  function deadlineEditor(r) {
+    if (r.savingDeadline) return el('div', 'meta', 'Сохраняю срок…');
+    var box = el('details', 'remedit');
+    box.appendChild(el('summary', '', r.deadline ? 'Изменить срок' : 'Указать срок'));
+    var label = el('label', 'cap');
+    label.appendChild(el('span', '', 'Выполнить до'));
+    var date = el('input', 'inp'); date.type = 'date'; date.min = r.date; date.value = r.deadline || '';
+    label.appendChild(date); box.appendChild(label);
+    box.appendChild(el('div', 'meta', 'Дата напоминания сохранится. Повторного сообщения не будет.'));
+    var save = el('button', 'sign', 'Сохранить срок'), remove = el('button', 'remclear', 'Убрать срок');
+    save.type = remove.type = 'button';
+    box.appendChild(save);
+    if (r.deadline) box.appendChild(remove);
+    function update(value) {
+      if (r.savingDeadline) return;
+      if (value !== null && (!value || value < r.date || date.validity.badInput)) {
+        date.focus(); alertMsg('Укажите срок выполнения не раньше напоминания.'); return;
+      }
+      var body = {action:'deadline', case_id:Number(CASE.id), id:Number(r.id), expectedDeadline:r.deadline || null, deadline:value};
+      r.savingDeadline = true;
+      date.disabled = save.disabled = remove.disabled = true; save.textContent = 'Сохраняю…';
+      checklistRequest('/api/checklist/reminders', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) },
+        async function (response) { return {status:response.status, result:await response.json()}; })
+        .then(function (ack) {
+          if (ack.status !== 200 || ack.result?.ok !== true || ack.result.id !== body.id || ack.result.deadline !== value) {
+            throw Object.assign(new Error('deadline'), { status:ack.status });
+          }
+          ++REM_LOAD;
+          var current = REM.find(function (item) { return item.id === r.id; });
+          if (current) { current.deadline = value; current.savingDeadline = false; }
+          haptic('ok'); render();
+        }).catch(function (error) {
+          r.savingDeadline = false;
+          render();
+          alertMsg(error.status === 409 ? 'Срок уже изменён. Проверьте актуальную дату в списке.' :
+            error.status === 403 ? 'Изменение срока недоступно. Обновите чек-лист.' :
+            'Изменение не подтверждено. Проверьте актуальную дату в списке.');
+          loadReminders();
+        });
+    }
+    save.onclick = function () { update(date.value); };
+    remove.onclick = function () { update(null); };
+    return box;
   }
 
   function haptic(kind) {
@@ -2198,38 +2295,57 @@ function checklistClient() {
 
     // ⏰ Напоминания — в 9:00 по Москве в личку
     var rg = group('rem', '⏰ Напоминания' + (REM && REM.length ? ' (' + REM.length + ')' : ''), null);
+    var caseReadOnly = CASE.archived || D._stage === 'Архив';
     if (REM === null) rg.body.appendChild(el('div', 'row meta', 'Загружаю…'));
     else {
       if (DECISION_DELIVERY) rg.body.appendChild(el('div', 'row meta', 'Проверить решение · ' + reminderStatusLabel(DECISION_DELIVERY)));
       REM.forEach(function (r) {
-        var row = el('div', 'row remrow' + (r.date <= mskToday() ? ' due' : ''));
+        var late = !caseReadOnly && r.deadline && r.deadline < mskToday();
+        var row = el('div', 'row remrow' + (late ? ' due' : ''));
         var tx = el('div', 'line');
         tx.appendChild(el('div', 'lbl', r.text));
-        tx.appendChild(el('div', 'meta', ruDate(r.date) + (r.date < mskToday() ? ' · просрочено' : r.date === mskToday() ? ' · сегодня' : '') + ' · ' + reminderStatusLabel(r.deliveryStatus, r.sent, r.date) + (r.by ? ' · ' + r.by : '')));
+        tx.appendChild(el('div', late ? 'meta warn' : 'meta', r.deadline
+          ? 'Выполнить до ' + ruDate(r.deadline) + (late ? ' · просрочено' : !caseReadOnly && r.deadline === mskToday() ? ' · сегодня' : '')
+          : 'Без срока выполнения'));
+        tx.appendChild(el('div', 'meta', 'Напоминание на ' + ruDate(r.date) + ' · ' + reminderStatusLabel(r.deliveryStatus, r.sent, r.date) + (r.by ? ' · ' + r.by : '')));
         row.appendChild(tx);
+        rg.body.appendChild(row);
+        if (caseReadOnly) return;
+        if (r.canEditDeadline) tx.appendChild(deadlineEditor(r));
         var x = el('button', 'remx', '✓'); x.type = 'button'; x.title = 'Сделано — убрать';
         x.onclick = function () {
           x.disabled = true;
           fetch('/api/checklist/reminders/done', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: r.id }) })
-            .then(function (q) { return q.json(); }).then(function (j) { if (j.ok) { REM = REM.filter(function (z) { return z.id !== r.id; }); haptic('ok'); render(); } else { x.disabled = false; alertMsg(j.error || 'Ошибка'); } })
+            .then(function (q) { return q.json(); }).then(function (j) { if (j.ok) { ++REM_LOAD; REM = REM.filter(function (z) { return z.id !== r.id; }); haptic('ok'); render(); } else { x.disabled = false; alertMsg(j.error || 'Ошибка'); } })
             .catch(function () { x.disabled = false; alertMsg('Нет связи'); });
         };
         row.appendChild(x);
-        rg.body.appendChild(row);
       });
+      if (!caseReadOnly) renderReminderEditor(rg);
+    }
+    root.appendChild(rg.box);
+
+    function renderReminderEditor(rg) {
       var add = el('div', 'row col');
       if (REM_DRAFT.date === null) REM_DRAFT.date = isoPlus(1);
       var chips = el('div', 'seg wrap');
       var txt = el('input', 'inp'); txt.placeholder = 'О чём напомнить'; txt.maxLength = 300; txt.value = REM_DRAFT.text;
       var dt = el('input', 'inp'); dt.type = 'date'; dt.min = mskToday(); dt.value = REM_DRAFT.date;
+      var end = el('input', 'inp'); end.type = 'date'; end.min = dt.value; end.value = REM_DRAFT.deadline;
       var draftHint = el('div', 'meta remdraft');
+      function sameReminder(body) {
+        return REM_DRAFT.text.trim() === body.text && REM_DRAFT.date === body.date && REM_DRAFT.deadline === (body.deadline || '');
+      }
       function showReminderDraft() {
-        var newer = REM_PENDING && (REM_DRAFT.text.trim() !== REM_PENDING.text || REM_DRAFT.date !== REM_PENDING.date);
+        end.min = dt.value;
+        var newer = REM_PENDING && !sameReminder(REM_PENDING);
         draftHint.textContent = REM_ATTEMPT && !REM_PENDING ? 'Сохранение прежнего напоминания не подтверждено. Проверьте его без повторного создания; новый текст останется в форме.'
+          : end.value && end.value < dt.value ? 'Укажите срок выполнения не раньше напоминания.'
           : newer || !REM_PENDING && REM_DRAFT.text.trim() ? 'Напоминание ещё не сохранено.' : REM_PENDING ? 'Сохраняю напоминание…' : '';
       }
       txt.oninput = function () { REM_DRAFT.text = txt.value; backupReminder(); showReminderDraft(); };
       dt.oninput = dt.onchange = function () { REM_DRAFT.date = dt.value; backupReminder(); showReminderDraft(); };
+      end.oninput = end.onchange = function () { REM_DRAFT.deadline = end.value; backupReminder(); showReminderDraft(); };
       showReminderDraft();
       REM_PRESETS.forEach(function (pr) {
         var b = el('button', 'sg', pr[0].replace(/^(Проверить|Уточнить у клиента) /, '').replace(/:.*$/, '')); b.type = 'button';
@@ -2237,9 +2353,14 @@ function checklistClient() {
         chips.appendChild(b);
       });
       add.appendChild(chips);
-      var two = el('div', 'two remadd');
-      two.appendChild(txt); two.appendChild(dt);
+      add.appendChild(txt);
+      var two = el('div', 'two remdates');
+      var remindLabel = el('label', 'cap remadd'), deadlineLabel = el('label', 'cap');
+      remindLabel.appendChild(el('span', '', 'Напомнить')); remindLabel.appendChild(dt);
+      deadlineLabel.appendChild(el('span', '', 'Выполнить до')); deadlineLabel.appendChild(end);
+      two.appendChild(remindLabel); two.appendChild(deadlineLabel);
       add.appendChild(two);
+      add.appendChild(el('div', 'meta', 'Срок можно оставить пустым. Тогда задача не станет просроченной.'));
       add.appendChild(draftHint);
       var go = el('button', 'sign', REM_PENDING ? 'Сохраняю…' : REM_ATTEMPT ? 'Проверить сохранение' : '+ Напомнить'); go.type = 'button'; go.disabled = !!REM_PENDING;
       go.onclick = function () {
@@ -2247,10 +2368,12 @@ function checklistClient() {
         if (!REM_ATTEMPT) {
           if (!txt.value.trim()) { txt.focus(); return; }
           if (!dt.value) { dt.focus(); return; }
+          if (end.validity.badInput || end.value && end.value < dt.value) { end.focus(); showReminderDraft(); return; }
           var random = window.crypto;
           if (!random?.getRandomValues) { alertMsg('Не удалось подготовить сохранение. Скопируйте текст и обновите форму.'); return; }
           var uuid = random.randomUUID ? random.randomUUID() : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g,function(c){return (Number(c)^random.getRandomValues(new Uint8Array(1))[0]&15>>Number(c)/4).toString(16);});
           REM_ATTEMPT = { body: { case_id: CASE.id, date: dt.value, text: txt.value.trim(), request_id: uuid }, uncertain: false };
+          if (end.value) REM_ATTEMPT.body.deadline = end.value;
         }
         var posted = REM_ATTEMPT.body;
         REM_PENDING = posted; backupReminder(); go.disabled = true; go.textContent = 'Сохраняю…'; showReminderDraft();
@@ -2259,9 +2382,9 @@ function checklistClient() {
             var j = response.body;
             if (!j?.ok) throw Object.assign(new Error(j?.error || 'Ошибка'),{definite:response.status>=400&&response.status<500&&j?.code!=='REMINDER_REQUEST_CHANGED'});
             if (!['number','string'].includes(typeof j.id) || !/^[1-9]\d*$/.test(String(j.id)) || !Number.isSafeInteger(Number(j.id)) || Number(j.id)>2147483647) throw new Error('Не удалось проверить номер сохранённого напоминания.');
-            REM_PENDING = null; REM_ATTEMPT = null;
-            if (j.done !== true && !REM.some(function(r){return Number(r.id)===Number(j.id);})) REM.push({ id: Number(j.id), date: posted.date, text: posted.text, by: ME, sent: false });
-            if (REM_DRAFT.text.trim() === posted.text && REM_DRAFT.date === posted.date) REM_DRAFT = { text: '', date: isoPlus(1) };
+            ++REM_LOAD; REM_PENDING = null; REM_ATTEMPT = null;
+            if (j.done !== true && !REM.some(function(r){return Number(r.id)===Number(j.id);})) REM.push({ id: Number(j.id), date: posted.date, deadline: j.deadline || null, canEditDeadline:true, text: posted.text, by: ME, sent: false });
+            if (sameReminder(posted)) REM_DRAFT = { text: '', date: isoPlus(1), deadline: '' };
             backupReminder();
             REM.sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : a.id - b.id; });
             haptic('ok'); render();
@@ -2273,14 +2396,28 @@ function checklistClient() {
           });
       };
       add.appendChild(go);
-      add.appendChild(el('div', 'meta', 'Придёт в 9:00 по Москве в личку: юристу клиента и вам.'));
+      add.appendChild(el('div', 'meta', 'Бот напомнит вам и юристу клиента в личных сообщениях с 9:00 по Москве.'));
       rg.body.appendChild(add);
     }
-    root.appendChild(rg.box);
 
     var stage = group('stage', 'Этап', null);
     var st = el('div', 'row col');
-    st.appendChild(segmented(CFG.stages, D._stage || CFG.stages[0], function (v) {
+    if (CASE.archived || D._stage === 'Архив') st.appendChild(el('div', 'lbl', 'Архив'));
+    else st.appendChild(segmented(CFG.stages, D._stage || CFG.stages[0], function (v) {
+      if (v === 'Архив') {
+        if (st.querySelector('#archive-prompt')) return;
+        var prompt = el('div', 'archive-prompt'); prompt.id = 'archive-prompt';
+        prompt.appendChild(el('p', '', 'Убрать клиента в архив? Напоминания остановятся, документы и ответы сохранятся.'));
+        var yes = el('button', 'sign', 'Убрать в архив'), no = el('button', 'pbtn', 'Отмена');
+        yes.type = no.type = 'button';
+        no.onclick = function () { prompt.remove(); };
+        yes.onclick = function () {
+          if (REM_PENDING || REM_ATTEMPT) { alertMsg('Сначала проверьте сохранение напоминания.'); return; }
+          D._stage = 'Архив'; render(); changed(); flush();
+        };
+        prompt.appendChild(yes); prompt.appendChild(no); st.appendChild(prompt); no.focus();
+        return;
+      }
       D._stage = v || CFG.stages[0];
       if (D._stage === 'Подано' && !D._submittedOn) { D._submittedOn = mskToday(); }
       if (D._submittedOn) D._decisionDue = addWorkdays(D._submittedOn, decisionDays(CASE.region));
@@ -2321,7 +2458,7 @@ function checklistClient() {
     L.sections.forEach(function (s, si) {
       var items = s.i.filter(visible);
       if (!items.length) return;
-      var g = group('s' + si, s.t, items, s.red, s.skip ? { mode: s.skip, label: s.skipLabel, items: items } : null);
+      var g = group('s' + si, s.t, items, s.red, s.skip && !caseReadOnly ? { mode: s.skip, label: s.skipLabel, items: items } : null);
       items.forEach(function (it) { g.body.appendChild(renderItem(it)); });
       root.appendChild(g.box);
     });
@@ -2334,6 +2471,10 @@ function checklistClient() {
     ta.oninput = function () { D._comment = ta.value; changed(); };
     cr.appendChild(ta); cb.appendChild(cr); cm.appendChild(cb);
     root.appendChild(cm);
+    if (caseReadOnly) {
+      root.querySelectorAll('input, textarea').forEach(function (field) { field.readOnly = true; });
+      root.querySelectorAll('button:not(.gh)').forEach(function (button) { button.disabled = true; });
+    }
 
     window.scrollTo(0, y);
     summary();
@@ -2679,6 +2820,7 @@ function checklistClient() {
     return operation;
   }
   async function saveChanges() {
+    if (CASE.archived) return true;
     clearTimeout(retryTimer); clearInterval(countdown);
     if (checklistConflict) {
       setSt('err', 'Чек-лист изменился в другом окне. Нажмите, чтобы сохранить копию и открыть актуальные ответы.');
@@ -2729,6 +2871,18 @@ function checklistClient() {
       return false;
     }
     if (ok) {
+      if (j.stageEvent) {
+        var history = document.getElementById('case-history');
+        var list = history && history.querySelector('ol'), event = j.stageEvent;
+        if (list && list.firstElementChild?.dataset.revision !== String(event.revision)) {
+          var row = el('li'); row.dataset.revision = String(event.revision);
+          row.appendChild(el('strong', '', event.from_stage + ' → ' + event.to_stage));
+          row.appendChild(el('br'));
+          row.appendChild(el('small', '', new Date(event.at).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' }) +
+            ' мск · ' + (event.name || 'Сотрудник') + ' · ' + (event.source === 'checklist' ? 'чек-лист' : 'карточка')));
+          list.prepend(row); history.hidden = false;
+        }
+      }
       var draftNote = D._comment || '';
       if (savedNote !== sentNote && draftNote !== sentNote && draftNote !== savedNote) {
         noteConflict = savedNote;
@@ -2749,7 +2903,10 @@ function checklistClient() {
       }
       failCount = 0; lastSaved = snapshot;
       if (dirty || JSON.stringify(D) !== snapshot) { backup(); setSt('saving', 'Сохраняю…'); timer = setTimeout(flush, 400); }
-      else { dropBackup(); setSt('ok', 'Сохранено'); }
+      else {
+        dropBackup(); setSt('ok', 'Сохранено');
+        if (D._stage === 'Архив') window.location.reload();
+      }
       return true;
     }
     // Recopy the latest edit after a failed request: another window may have
@@ -2844,7 +3001,7 @@ function checklistClient() {
   var restored = false;
   try {
     var storedBackup = localStorage.getItem(LKEY), bk = JSON.parse(storedBackup || 'null');
-    if (bk && bk.d && Date.now() - bk.t < 7 * 24 * 3600 * 1000) {
+    if (!CASE.archived && bk && bk.d && Date.now() - bk.t < 7 * 24 * 3600 * 1000) {
       lastBackup = storedBackup; localSaved = true;
       if (sameSnapshot(bk.d, D)) {
         // The previous request committed before its ACK was lost. Keep the
@@ -2863,10 +3020,12 @@ function checklistClient() {
   render();
   loadReminders();
   if (restored) { setSt('saving', 'Восстановлены несохранённые отметки, сохраняю…'); setTimeout(flush, 300); }
-  else setSt('ok', 'Сохранено');
+  else setSt('ok', CASE.archived ? 'Архив · только чтение' : 'Сохранено');
 }
 
 function checklistPage(c, L, actorId) {
+  const archived = c.data?._stage === 'Архив';
+  const archiveUI = require('./checklist-setup');
   var css = [
     ':root{--bg:#E8EEF6;--ink:#0E1A2B;--ink2:#5B6B82;--glass:rgba(255,255,255,.56);--glass2:rgba(255,255,255,.72);--edge:rgba(255,255,255,.85);--hair:rgba(14,26,43,.08);--well:rgba(14,26,43,.06);',
     ' --ok:#1FA971;--bad:#E5484D;--na:#8A94A6;--warn:#C27C0E;--accent:#2F6BFF;--o1:#8EC5FF;--o2:#C3B2FF;--o3:#9CEBD3;--shadow:0 10px 30px rgba(30,52,90,.12),0 1px 2px rgba(30,52,90,.06)}',
@@ -2954,7 +3113,9 @@ function checklistPage(c, L, actorId) {
     '.reqbtn{margin-top:10px;width:100%}.reqbtn:disabled{opacity:.6}',
     '.remrow{flex-wrap:nowrap}.remrow.due:before{background:var(--warn)}',
     '.remx{flex-shrink:0;width:34px;height:34px;border-radius:17px;border:0;background:var(--well);color:var(--ok);font-size:16px;font-weight:700;cursor:pointer}',
-    '.remadd{margin:8px 0}.remadd .inp:first-child{flex:2}.remadd .inp:last-child{flex:1;min-width:0}',
+    '.remdates{width:100%;margin-top:8px;flex-wrap:wrap}.remdates .cap{min-width:124px}.remdates .inp{min-width:0;min-height:40px;padding:8px}',
+    '.remedit summary,.remclear{color:var(--accent);font:inherit;font-size:14px;font-weight:600;cursor:pointer;padding:9px 0;border:none;background:none}',
+    '.remedit .sign{margin:8px 10px 0 0}.remedit .inp{min-width:0}.remclear{color:var(--bad)}',
     '.sign:disabled{opacity:.6}',
     '.skip{font-size:12.5px;font-weight:650;color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);padding:5px 10px;border-radius:999px;cursor:pointer;white-space:nowrap}',
     '.doclist{margin:-2px 0 10px}',
@@ -2974,13 +3135,16 @@ function checklistPage(c, L, actorId) {
     '.pbtn{flex:none;min-height:44px;border:0;border-radius:999px;padding:11px 18px;font:inherit;font-weight:600;font-size:14px;color:var(--ink);background:var(--well);cursor:pointer}',
     '#rework-panel{border-radius:22px;padding:15px;margin:10px 0 16px}#rework-panel h2{font-size:17px}#rework-panel p{margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere}#rework-panel label{display:block;margin:10px 0 5px;font-weight:600}#rework-panel textarea{width:100%;min-height:100px;padding:10px;border:1px solid var(--hair);border-radius:12px;background:var(--well);color:var(--ink);font:inherit;resize:vertical}#rework-panel details{margin-top:12px}#rework-panel summary{cursor:pointer;padding:8px 0}#rework-panel .rework-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}#rework-panel .pbtn{display:inline-flex;align-items:center;text-decoration:none}#rework-panel [role=alert]{color:var(--bad)}#rework-panel .rework-history{border-top:1px solid var(--hair);padding:10px 0}#rework-panel [hidden]{display:none!important}',
     '#rework-panel .rework-primary{background:var(--accent);color:#fff}#rework-panel .pbtn:disabled{opacity:.65;cursor:wait}',
+    '.case-section{padding:14px 16px;margin:12px 0;border-radius:20px;background:var(--glass);border:1px solid var(--edge)}.case-section h2{font-size:17px}.case-section p,.archive-prompt p{margin:8px 0}.case-section small{color:var(--ink2)}',
+    '.case-controls{display:flex;flex-wrap:wrap;gap:8px}.case-controls button{border:0;border-radius:14px;padding:12px 14px;min-height:44px;background:var(--well);color:var(--ink);font:inherit;font-weight:600;cursor:pointer}.case-controls .primary{background:var(--accent);color:#fff}.case-controls button:disabled{opacity:.6}',
+    '.archive-prompt .sign{background:var(--bad);margin-right:8px}#case-action-status:not(:empty){margin:10px 0}#list .sg:disabled{opacity:1;cursor:default}',
     '#connectionBtn{flex:1 0 100%;background:var(--accent);color:#fff}#connectionBtn[hidden]{display:none}.pbtn:focus-visible,.st:focus-visible{outline:2px solid var(--accent);outline-offset:2px}',
     'button:focus-visible,.inp:focus-visible{outline:2px solid var(--accent);outline-offset:2px}',
     '@media (prefers-reduced-motion:reduce){*{transition:none!important}}',
     // печать
     '@media print{',
     ' html,body{background:#fff!important;color:#000;padding:0;font-size:11px}',
-    ' .field,.dock,#capsule .pbad,.chev,.link,.sign,.skip,#rework-panel{display:none!important}',
+    ' .field,.dock,#capsule .pbad,.chev,.link,.sign,.skip,#rework-panel,.case-section{display:none!important}',
     ' .docrow{padding:2px 0}.docname{font-size:11px}.docrow.lack .docname{color:#000;text-decoration:underline}',
     ' .glass{background:#fff!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;box-shadow:none!important;border:1px solid #bbb}',
     ' .glass:before{display:none}',
@@ -2997,7 +3161,7 @@ function checklistPage(c, L, actorId) {
 
   var cfg = {
     list: L, viewer: actorId, data: Object.fromEntries(Object.entries(c.data || {}).filter(function (entry) { return entry[0] !== '_handoff' && entry[0] !== '_lastClientAction'; })), stages: STAGES,
-    caseInfo: { id: c.id, service: c.service, lawyer: c.lawyer_name, region: c.region, revision: Number(c.checklist_revision) || 0 }
+    caseInfo: { id: c.id, service: c.service, lawyer: c.lawyer_name, region: c.region, revision: Number(c.checklist_revision) || 0, archived }
   };
 
   var facts = [
@@ -3012,6 +3176,7 @@ function checklistPage(c, L, actorId) {
     '<style>' + css + '</style></head><body>' +
     '<div class="field" aria-hidden="true"><i></i><i></i><i></i></div>' +
     '<header class="top"><div class="kicker">' + esc(L.title) + '</div><h1>' + esc(c.org) + '</h1><div class="facts">' + facts + '</div></header>' +
+    (archived ? archiveUI.actionPanel(c, false) : '') + archiveUI.historyPanel(c) +
     '<section id="rework-panel" class="glass" aria-labelledby="rework-title" hidden><h2 id="rework-title">Доработка заявки</h2><div id="rework-state" role="status" aria-live="polite"></div><div id="rework-content"></div></section>' +
     '<button id="capsule" class="glass" type="button" aria-label="Прогресс чек-листа">' +
     '<svg viewBox="0 0 40 40"><circle class="trk" cx="20" cy="20" r="15"/><circle id="ring" cx="20" cy="20" r="15"/></svg>' +
@@ -3021,8 +3186,10 @@ function checklistPage(c, L, actorId) {
     '<div class="dock glass"><span id="st" class="st" role="status" aria-live="polite" tabindex="0"></span><button id="printBtn" class="pbtn" type="button">Печать</button><button id="connectionBtn" class="pbtn" type="button" hidden>Проверить соединение</button></div>' +
     '<script>var HOLIDAYS=' + json(HOLIDAYS) + ';var WORKING_DAYS=' + json(WORKING_DAYS) + ';var DEFAULT_HOLIDAYS=' + json(DEFAULT_HOLIDAYS) + ';' +
     [isWorkday, addWorkdays, workdaysBetween, decisionDays, mskToday, ruDate].map(function (f) { return f.toString(); }).join('\n') +
-    '\nwindow.__CFG=' + json(cfg) + ';(' + checklistClient.toString() + ')();(' + require('./case-rework-ui').toString() + ')(' + JSON.stringify(Number(c.id)) + ',' + JSON.stringify(String(actorId)) + ');</script>' +
+    '\nwindow.__CFG=' + json(cfg) + ';(' + checklistClient.toString() + ')();' +
+    (archived ? '(' + archiveUI.clientActions.toString() + ')(' + JSON.stringify(String(actorId)) + ');' : '') +
+    '(' + require('./case-rework-ui').toString() + ')(' + JSON.stringify(Number(c.id)) + ',' + JSON.stringify(String(actorId)) + ');</script>' +
     '</body></html>';
 }
 
-module.exports = { setupHandoff: setupHandoff, saveAudit: saveAudit, setupReportsBot: setupReportsBot, setupReportsWeb: setupReportsWeb, setupRequestsWeb: setupRequestsWeb, checklistCounts };
+module.exports = { setupHandoff: setupHandoff, saveAudit: saveAudit, setupReportsBot: setupReportsBot, setupReportsWeb: setupReportsWeb, setupRequestsWeb: setupRequestsWeb, checklistCounts, isWorkday };

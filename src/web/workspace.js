@@ -114,7 +114,19 @@ function makeSnapshot(account, cases, now) {
   const clients = [];
   const tasks = [];
   for (const row of cases) {
-    const id = String(row.id);
+    // When a manager authored a reminder on an unrelated case the query
+    // returns only that reminder. Do not construct a client or expose its ID.
+    const personal = row.id == null;
+    if (personal && account.role !== 'manager') continue;
+    const id = personal ? null : String(row.id);
+    for (const reminder of row.reminders || []) {
+      tasks.push({
+        id: String(reminder.id), clientID: personal ? 'personal-' + reminder.id : id, title: reminder.title,
+        dueDate: reminder.deadline || reminder.remindOn, remindOn: reminder.remindOn, deadline: reminder.deadline || null,
+        completed: reminder.completed === true, editable: account.role === 'lawyer',
+      });
+    }
+    if (personal) continue;
     const stage = row.stage || STAGES[0];
     const sections = checklistSections(row);
     const checklistItems = sections.flatMap(section => section.items);
@@ -133,12 +145,6 @@ function makeSnapshot(account, cases, now) {
       done: checklistItems.filter(item => isChecklistItemResolved(definitions.get(item.id), row.checklist_choices?.[item.id])).length,
       total: checklistItems.length,
     });
-    for (const reminder of row.reminders || []) {
-      tasks.push({
-        id: String(reminder.id), clientID: id, title: reminder.title, dueDate: reminder.dueDate,
-        completed: reminder.completed === true, editable: account.role === 'lawyer',
-      });
-    }
     if (row.decision_due && ['Подано', 'Выездная проверка'].includes(stage)) {
       tasks.push({
         id: 'decision-' + id, clientID: id, title: 'Проверить решение', dueDate: row.decision_due,
@@ -169,16 +175,20 @@ const SELECT_CASES = `
     c.data ->> '_stage' AS stage, c.data ->> '_comment' AS note,
     c.data - '_handoff' AS checklist_choices,
     to_char(c.decision_due, 'YYYY-MM-DD') AS decision_due, reminders.items AS reminders
-  FROM cases c
+  FROM cases active
+  LEFT JOIN cases c ON c.id = active.id AND
+    (($2 = 'lawyer' AND c.lawyer_tg_id = $1) OR ($2 = 'manager' AND c.created_by = $1))
   LEFT JOIN LATERAL (
     SELECT json_agg(json_build_object(
-      'id', r.id, 'title', r.text, 'dueDate', to_char(r.remind_on, 'YYYY-MM-DD'),
+      'id', r.id, 'title', r.text, 'remindOn', to_char(r.remind_on, 'YYYY-MM-DD'),
+      'deadline', to_char(r.deadline, 'YYYY-MM-DD'),
       'completed', COALESCE(r.done, false)
     ) ORDER BY r.remind_on, r.id) AS items
-    FROM case_reminders r WHERE r.case_id = c.id
+    FROM case_reminders r WHERE r.case_id = active.id
+      AND (c.id IS NOT NULL OR ($2 = 'manager' AND r.created_by = $1 AND r.done IS FALSE))
   ) reminders ON true
-  WHERE (($2 = 'lawyer' AND c.lawyer_tg_id = $1) OR ($2 = 'manager' AND c.created_by = $1))
-    AND COALESCE(c.data ->> '_stage', '') <> 'Архив'
+  WHERE (c.id IS NOT NULL OR reminders.items IS NOT NULL)
+    AND COALESCE(active.data ->> '_stage', '') <> 'Архив'
     AND EXISTS (SELECT 1 FROM workspace_sessions current_session JOIN staff current_staff ON current_staff.tg_id=current_session.staff_id
       WHERE current_session.token_digest=$3 AND current_session.staff_id=$1 AND current_session.expires_at>NOW()
         AND current_session.revoked_at IS NULL AND current_staff.approved IS TRUE AND current_staff.role=$2)
@@ -272,7 +282,11 @@ function setupWorkspace(app, options = {}) {
   app.get(namespace + '/snapshot', authenticated(async (req, res, account, digest) => {
     const { rows } = await pool.query(SELECT_CASES, [account.id, account.role,digest]);
     if(!rows.length&&!await currentAccount(res,account,digest))return;
-    return res.json(makeSnapshot(account, rows, now()));
+    const snapshot = makeSnapshot(account, rows, now());
+    if (options.monitor) res.once('finish', () => {
+      if (res.statusCode === 200) options.monitor.workspace(account.id);
+    });
+    return res.json(snapshot);
   }));
   app.patch(namespace + '/reminders/:id', authenticated(async (req, res, account,digest) => {
     if (account.role !== 'lawyer') return readOnly(res);

@@ -73,7 +73,7 @@ async function database(run) {
         org TEXT, address TEXT, kind TEXT, service TEXT, checklist_key TEXT, audit_text TEXT, phone TEXT,
         done INT, total INT, data JSONB, decision_due DATE
       );
-      CREATE TABLE case_reminders (id INT PRIMARY KEY, case_id INT, remind_on DATE, text TEXT, done BOOLEAN);
+      CREATE TABLE case_reminders (id INT PRIMARY KEY, case_id INT, remind_on DATE, text TEXT, done BOOLEAN, deadline DATE, created_by BIGINT);
       INSERT INTO staff VALUES
         (101, 'Юрист', 'lawyer', true), (102, 'Второй юрист', 'lawyer', true),
         (103, 'Менеджер', 'manager', true), (104, 'Ожидает доступа', 'lawyer', false),
@@ -84,7 +84,7 @@ async function database(run) {
         (2, 102, 103, 'Клиент другого юриста', '', '', '', '', '', '', 0, 0, '{}', NULL),
         (3, 101, 103, 'Архивный клиент', '', '', '', '', '', '', 0, 0, '{"_stage":"Архив"}', NULL),
         (4, 102, 102, 'Не передавался менеджером', '', '', '', '', '', '', 0, 0, '{}', NULL);
-      INSERT INTO case_reminders VALUES
+      INSERT INTO case_reminders(id, case_id, remind_on, text, done) VALUES
         (11, 1, '2026-11-05', 'Подготовить письмо', false),
         (12, 1, '2026-11-07', 'Задача выполнена', true),
         (21, 2, '2026-11-06', 'Чужая задача', false),
@@ -154,14 +154,50 @@ test('lawyers see assigned active cases, managers see cases they handed off, and
   assert.equal(result.body.clients[0].report, 'Текст отчёта');
   assert.ok(result.body.clients[0].checklist.length > 0);
   assert.deepEqual(result.body.tasks, [
-    { id: '11', clientID: '1', title: 'Подготовить письмо', dueDate: '2026-11-05', completed: false, editable: true },
+    { id: '11', clientID: '1', title: 'Подготовить письмо', dueDate: '2026-11-05', remindOn: '2026-11-05', deadline: null, completed: false, editable: true },
     { id: 'decision-1', clientID: '1', title: 'Проверить решение', dueDate: '2026-11-06', completed: false, editable: false },
-    { id: '12', clientID: '1', title: 'Задача выполнена', dueDate: '2026-11-07', completed: true, editable: true },
+    { id: '12', clientID: '1', title: 'Задача выполнена', dueDate: '2026-11-07', remindOn: '2026-11-07', deadline: null, completed: true, editable: true },
   ]);
   assert.doesNotMatch(JSON.stringify(result.body), /private-phone|private-data|Чужая задача|Архивный клиент/);
   const handedOff = await request('GET', 'snapshot', manager);
   assert.deepEqual(handedOff.body.clients.map(c => c.id).sort(), ['1', '2']);
   assert.ok(handedOff.body.tasks.every(t => !t.editable));
+}));
+
+test('workspace separates early reminders, optional deadlines and automatic decision dates', pg, async () => database(async ({ db, request, connect }) => {
+  await db.exec("UPDATE case_reminders SET deadline='2026-11-12' WHERE id=11");
+  const { body } = await request('GET', 'snapshot', await connect(101));
+  assert.equal(body.tasks[0].id, 'decision-1');
+  assert.equal(body.tasks[0].dueDate, '2026-11-06');
+  assert.equal(body.tasks[0].remindOn, undefined);
+  assert.deepEqual(body.tasks.find(t => t.id === '11'), {
+    id: '11', clientID: '1', title: 'Подготовить письмо', dueDate: '2026-11-12',
+    remindOn: '2026-11-05', deadline: '2026-11-12', completed: false, editable: true,
+  });
+}));
+
+test('a manager sees only their own personal reminder without client details even with no visible cases', pg, async () => database(async ({ db, request, connect }) => {
+  await db.exec(`
+    UPDATE cases SET created_by=102,decision_due='2026-11-23',data='{"_stage":"Подано","_comment":"Hidden note"}' WHERE id IN (1,2,4);
+    UPDATE case_reminders SET created_by=103 WHERE id=31;
+    INSERT INTO case_reminders VALUES
+      (41,4,'2026-11-06','Own reminder',false,'2026-11-13',103),
+      (42,4,'2026-11-10','Another author',false,NULL,102),
+      (43,4,'2026-11-06','Already done',true,NULL,103);
+  `);
+  const credential = await connect(103);
+  const { body } = await request('GET', 'snapshot', credential);
+  assert.deepEqual(body.clients, []);
+  assert.deepEqual(body.tasks, [{
+    id:'41', clientID:'personal-41', title:'Own reminder', remindOn:'2026-11-06',
+    dueDate:'2026-11-13', deadline:'2026-11-13', completed:false, editable:false,
+  }]);
+  assert.equal((await request('PATCH','reminders/:id',credential,{completed:true},{id:'41'})).status,403);
+  await db.exec("UPDATE cases SET created_by=103 WHERE id=4");
+  const visible = (await request('GET', 'snapshot', credential)).body;
+  assert.deepEqual(visible.tasks.filter(t => t.id === '41').map(t => t.clientID), ['4']);
+  await db.exec("UPDATE cases SET data='{\"_stage\":\"Архив\"}' WHERE id=4");
+  assert.deepEqual((await request('GET', 'snapshot', credential)).body.tasks, []);
 }));
 
 test('workspace checklist keeps actual answers and missing documents grouped and hides inapplicable data', pg, async () => database(async ({ db, request, connect }) => {

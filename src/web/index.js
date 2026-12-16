@@ -21,6 +21,8 @@ function adminPasswordMatches(supplied) {
 }
 
 function setupWeb(app) {
+  const { createMonitor, databaseHealth } = require('../service-monitor');
+  const monitor = createMonitor();
   require('./auth').setupAuth(app);
   app.use('/admin/login', express.json({ limit: '4kb' }), express.urlencoded({ extended: false, limit: '4kb' }));
   app.use('/api/requests/incoming', express.json({ limit: '256kb' }), express.urlencoded({ extended: false, limit: '256kb' }));
@@ -34,7 +36,7 @@ function setupWeb(app) {
       error: tooLarge ? 'Запрос слишком большой. Добавляйте файлы до 12 МБ по одному.' : 'Не удалось прочитать запрос проверки. Попробуйте ещё раз.',
     });
   });
-  app.get('/health', (req, res) => res.json({ ok: true, ts: Date.now() }));
+  app.get('/health', databaseHealth(pool));
   app.use(express.static(path.join(__dirname, '../../public')));
   require('./egrn-downloads').setupEgrnDownloads(app);
 
@@ -46,7 +48,7 @@ function setupWeb(app) {
     cookie: { maxAge: 86400000, httpOnly: true, sameSite: 'lax' },
   }));
 
-  require('./workspace').setupWorkspace(app);
+  require('./workspace').setupWorkspace(app, { monitor });
   require('../db/pool').query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS submitted_name TEXT').catch((e) => console.error('orders.submitted_name:', e.message));
 
   const requireAuth = (req, res, next) => {
@@ -183,9 +185,10 @@ function setupWeb(app) {
   app.get('/audit-wizard.css', (req, res) => res.type('text/css').send(auditWizard.css()));
   app.get('/audit-wizard-client.js', (req, res) => res.type('application/javascript').send(auditWizard.client()));
   app.get('/audit-plan-editor.js', (req, res) => res.sendFile(require('path').join(__dirname, 'audit-plan-editor.js')));
-    require('./handoff').setupHandoff(app);
+    require('./handoff').setupHandoff(app, monitor);
     require('./handoff').setupReportsWeb(app);
   app.use(errorHandler);
+  return monitor;
 }
 
 function loginPage(error = '') {

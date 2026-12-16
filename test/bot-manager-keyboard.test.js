@@ -24,7 +24,7 @@ function harness(initialStaff, adminIds = '') {
     './formatter': { esc: String }, '../web/workspace': {},
   };
   const context = vm.createContext({ module: { exports: {} }, console: { log() {}, error() {} },
-    process: { env: { BOT_TOKEN: 'synthetic', GROUP_CHAT_ID: '-100123', WEBAPP_URL: 'https://bot.example' } },
+    process: { env: { BOT_TOKEN: 'synthetic', GROUP_CHAT_ID: '-100123', WEBAPP_URL: 'https://bot.example', get ADMIN_TG_IDS() { return configuredAdmins; } } },
     require(name) {
       if (name === 'telegraf') return { Markup, Telegraf: function () { return bot; } };
       if (name === '../web/auth') return { ensureStaff: async () => {},
@@ -53,6 +53,15 @@ function harness(initialStaff, adminIds = '') {
 }
 function buttons(reply) { return reply?.extra?.reply_markup?.keyboard?.flat() || []; }
 function find(reply, text) { return buttons(reply).find(button => button.text === text); }
+
+test('system status is discoverable only by an approved administrator, including one working as a lawyer', async () => {
+  const h = harness({ tg_id: 42, name: 'Администратор', role: 'lawyer', approved: true }, '1, 42;56');
+  const visible = () => buttons(h.replies.at(-1)).some(button => (button.text || button) === '🩺 Состояние системы');
+  await h.start(); assert.equal(visible(), true);
+  h.setAdminIds('1, 56'); await h.start(); assert.equal(visible(), false);
+  h.setStaff({tg_id:42, role:'manager', approved:true}); await h.start(); assert.equal(visible(),false);
+  h.setAdminIds('42'); h.setStaff({tg_id:42, role:'manager', approved:false}); await h.start(); assert.equal(visible(),false);
+});
 
 test('approved private start repairs the same actor menu while unapproved and group starts issue no menu key', async () => {
   const h=harness({tg_id:42,name:'Юрист',role:'lawyer',approved:true});

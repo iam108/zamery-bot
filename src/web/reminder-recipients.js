@@ -45,10 +45,54 @@ async function completeReminder(db, reminderId, actorId) {
   const admin = canManageCases({ approved: true, role: 'auditor' }, actorId);
   const result = await db.query(`UPDATE case_reminders AS reminder SET done=true
     FROM cases c,staff actor WHERE reminder.id=$1 AND c.id=reminder.case_id
+      AND COALESCE(c.data->>'_stage','') <> 'Архив'
       AND actor.tg_id=$2 AND actor.approved=true
       AND (actor.role='manager' OR $3::boolean OR actor.role='lawyer' AND c.lawyer_tg_id=actor.tg_id)
     RETURNING reminder.id`, [Number(reminderId), actorId, admin]);
   return result.rows.length > 0;
 }
 
-module.exports = { loadRecipientAccess, recipientIds, completeReminder };
+// Authorization, the stored deadline and the active state must refer to the
+// same revision of the reminder, case and staff member at the time of writing.
+function canEditDeadline(actor, actorId, client, reminder) {
+  return client?.data?._stage !== 'Архив' && !reminder.done && canAccessCase(actor, actorId, client) &&
+    ((actor.role === 'lawyer' && String(client.lawyer_tg_id) === String(actorId)) ||
+     String(reminder.created_by) === String(actorId));
+}
+
+async function setDeadline(pool, actorId, { case_id, id, deadline, expectedDeadline }) {
+  const connection = await pool.connect();
+  try {
+    await connection.query('BEGIN');
+    const row = (await connection.query(`
+      SELECT r.id,r.done,r.created_by,to_char(r.remind_on,'YYYY-MM-DD') AS day,
+        to_char(r.deadline,'YYYY-MM-DD') AS deadline, c.lawyer_tg_id, c.data->>'_stage' AS stage,
+        actor.role,actor.approved
+      FROM case_reminders r JOIN cases c ON c.id=r.case_id JOIN staff actor ON actor.tg_id=$3
+      WHERE r.id=$1 AND c.id=$2
+      FOR SHARE OF c,actor FOR UPDATE OF r`, [id,case_id,actorId])).rows[0];
+    if (!row || !canEditDeadline(row, actorId, { lawyer_tg_id: row.lawyer_tg_id, data: { _stage: row.stage } }, row)) {
+      await connection.query('ROLLBACK');
+      return { status: 403, error: 'Срок недоступен для изменения. Обновите чек-лист.' };
+    }
+    if (deadline && deadline < row.day) {
+      await connection.query('ROLLBACK');
+      return { status: 400, error: 'Укажите срок выполнения не раньше напоминания.' };
+    }
+    // Replaying the same change after a lost response must not rearm the notification.
+    if (row.deadline !== deadline) {
+      if (row.deadline !== expectedDeadline) {
+        await connection.query('ROLLBACK');
+        return { status: 409, error: 'Срок уже изменён. Проверьте актуальную дату в списке.' };
+      }
+      await connection.query('UPDATE case_reminders SET deadline=$2 WHERE id=$1', [id,deadline]);
+    }
+    await connection.query('COMMIT');
+    return { status: 200, id: row.id, deadline };
+  } catch (error) {
+    await connection.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally { connection.release(); }
+}
+
+module.exports = { loadRecipientAccess, recipientIds, completeReminder, canEditDeadline, setDeadline };

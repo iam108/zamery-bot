@@ -131,6 +131,20 @@ test('marking a case reminder done during its first delivery prevents sending it
   await h.reminders(); assert.deepEqual(h.deliveries.map(event => event.chat), ['808']);
 }));
 
+test('Telegram sends at the reminder date and displays the actual deadline only when supplied',pg,async()=>fixture(async h=>{
+  await h.db.exec("INSERT INTO case_reminders(id,case_id,remind_on,text,created_by,deadline) VALUES(1,17,'2026-11-05','First',808,'2026-11-17'),(2,17,'2026-11-05','Second',808,NULL),(3,17,'2026-11-06','Third',808,'2026-11-15')");
+  await h.reminders();
+  assert.equal(h.deliveries.length,2);
+  assert.match(h.deliveries[0].text,/Выполнить до 17\.11\.2026/);
+  assert.match(h.deliveries[0].text,/Напоминание на 05\.11\.2026/);
+  assert.match(h.deliveries[1].text,/Без срока выполнения/);
+  const items = (await h.getReminders()).items;
+  assert.equal(items[0].date,'2026-11-05'); assert.equal(items[0].deadline,'2026-11-17');
+  assert.equal(items[1].deadline,null); assert.equal(items[2].sent,false);
+  h.advance(24*3600000); await h.reminders();
+  assert.equal(h.deliveries.length,3); assert.match(h.deliveries[2].text,/Third/);
+}));
+
 test('archived clients pause existing personal reminders without losing their dates or resuming them before restoration', pg, async () => fixture(async h => {
   await h.db.exec("INSERT INTO case_reminders(id,case_id,remind_on,text,created_by) VALUES(1,17,'2026-11-05','Synthetic archived reminder',101)");
   const before = (await h.db.query('SELECT * FROM case_reminders WHERE id=1')).rows[0];
@@ -139,6 +153,8 @@ test('archived clients pause existing personal reminders without losing their da
   const paused = (await h.db.query('SELECT * FROM case_reminders WHERE id=1')).rows[0];
   assert.equal(paused.done, false); assert.equal(paused.sent_at, null); assert.deepEqual(paused.remind_on, before.remind_on); assert.equal(paused.text, before.text);
   const pausedStatus = (await h.getReminders()).items[0].deliveryStatus; assert.equal(pausedStatus.state, 'paused'); assert.equal(pausedStatus.nextAt, null); assert.equal(pausedStatus.total, 2);
+  assert.equal((await h.complete('callback')).ok,false);
+  assert.equal((await h.complete('http')).ok,false);
   h.restart(); h.advance(10*60*1000); await h.reminders(); assert.deepEqual(h.deliveries, [], 'Restarting cannot resume an archived task');
   await h.db.exec("UPDATE cases SET data=jsonb_set(data,'{_stage}','\"Подано\"') WHERE id=17");
   await h.reminders(); assert.deepEqual(h.deliveries.map(event => event.chat), ['808', '101']);
