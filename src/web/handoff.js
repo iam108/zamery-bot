@@ -98,19 +98,28 @@ async function syncChecklist(req, res) {
     return res.status(400).json({ ok:false, code:'invalid_sync' });
   const { rows:[row] } = await pool.query(`
     SELECT c.lawyer_tg_id, c.checklist_revision, c.checklist_key, s.role, s.approved,
+      c.data->'_workspaceNote' = 'true'::jsonb AS note_protected,
       CASE WHEN c.checklist_revision <> $2 OR COALESCE(c.data->>'_comment','') <> $3
         THEN c.data - '_handoff' - '_lastClientAction' - '_workspaceNote' END AS changes,
-      CASE WHEN c.checklist_revision <> $2 THEN c.stage_history END AS history
+      CASE WHEN c.checklist_revision <> $2 THEN c.stage_history END AS history,
+      CASE WHEN $5::jsonb IS NOT NULL THEN $5::jsonb <> COALESCE((
+        SELECT jsonb_agg(jsonb_build_array(r.id,to_char(r.deadline,'YYYY-MM-DD')) ORDER BY r.remind_on,r.id)
+        FROM case_reminders r WHERE r.case_id=c.id AND r.done=false
+      ),'[]'::jsonb) END AS reminders_changed
     FROM cases c LEFT JOIN staff s ON s.tg_id=$4 WHERE c.id=$1`,
-    [case_id, revision, note, req.tgUser.id]);
+    [case_id, revision, note, req.tgUser.id, Array.isArray(req.body.reminders) ? JSON.stringify(req.body.reminders) : null]);
   if (!requireCase(req, res, row)) return;
   if (!canAccessCase(row, req.tgUser.id, row)) return res.status(403).json({ ok:false, code:'CASE_FORBIDDEN' });
   if (req.workspaceAccess && !await req.workspaceAccess.recheck(res)) return;
   if (!checklistExists(row.checklist_key)) return res.status(409).json({ ok:false, code:'CHECKLIST_SETUP_REQUIRED' });
-  if (!row.changes) return res.json({ ok:true, changed:false });
+  // Reminder mutations do not increment the answer revision. Only request a
+  // fresh authorized list if the active IDs or their deadlines changed.
+  const reminders = row.reminders_changed ? { remindersChanged:true } : {};
+  if (!row.changes) return res.json({ ok:true, changed:false, ...reminders });
   const events = (row.history || []).filter(event => event.revision > revision)
     .map(({from_stage,to_stage,at,name,source,revision}) => ({from_stage,to_stage,at,name,source,revision}));
-  return res.json({ ok:true, changed:true, case_id, revision:row.checklist_revision, data:row.changes, events });
+  return res.json({ ok:true, changed:true, case_id, revision:row.checklist_revision, data:row.changes, events,
+    noteProtected:row.note_protected === true, ...reminders });
 }
 function validCalendarDate(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -879,8 +888,8 @@ async function sendCaseReminders(bot) {
       var locked = (await client.query('SELECT * FROM case_reminders WHERE id=$1 AND done=false AND sent_at IS NULL', [rows[i].id])).rows[0];
       if (!locked) continue;
       var r = Object.assign({}, rows[i], locked);
-      var due = storedDate(r.remind_on), deadline = storedDate(r.deadline);
-      var text = '⏰ <b>Напоминание</b>\n🏢 ' + esc(r.org) + (r.inn ? ' · ИНН ' + esc(r.inn) : '') + '\n\n' + esc(r.text) +
+      var due = storedDate(r.remind_on);
+      const message = deadline => '⏰ <b>Напоминание</b>\n🏢 ' + esc(r.org) + (r.inn ? ' · ИНН ' + esc(r.inn) : '') + '\n\n' + esc(r.text) +
         '\n\n' + (deadline ? '<b>Выполнить до ' + ruDate(deadline) + '</b>' + (deadline < today ? ' · срок прошёл' : deadline === today ? ' · сегодня' : '') : 'Без срока выполнения') +
         '\n<i>Напоминание на ' + ruDate(due) + (r.created_name ? ' · ' + esc(r.created_name) : '') + '</i>';
       var kb = { inline_keyboard: [[
@@ -890,10 +899,12 @@ async function sendCaseReminders(bot) {
       var to = [...new Set([r.lawyer_tg_id, r.created_by].filter(value => /^[1-9]\d*$/.test(String(value))).map(String))];
       var receipts = Object.assign({}, r.delivery || {});
       var currentCase = null;
+      let currentDeadline;
       var refreshAccess = async function () {
         currentCase = (await client.query('SELECT * FROM cases WHERE id=$1', [r.case_id])).rows[0];
         var checked = await require('./reminder-recipients').loadRecipientAccess(client, currentCase, [r.created_by], Date.now(), { reminderId: r.id });
         currentCase = checked.client;
+        currentDeadline = storedDate(checked.reminderDeadline);
         var access = checked.access;
         access.next_at = reminderRetryAt(access.next_at,false);
         receipts._access = access;
@@ -916,7 +927,7 @@ async function sendCaseReminders(bot) {
               var gate = await refreshAccess();
               return gate.checked && gate.allowed.includes(chat);
             },
-            send: () => bot.telegram.sendMessage(chat, text, { parse_mode: 'HTML', reply_markup: kb }),
+            send: () => bot.telegram.sendMessage(chat, message(currentDeadline), { parse_mode: 'HTML', reply_markup: kb }),
           });
         } catch (e) { console.error('case reminder delivery failed', e.response && e.response.error_code || e.code || 'send_failed'); }
       }
@@ -2218,17 +2229,21 @@ function checklistClient() {
     if (status.state === 'sending') return 'отправляю…';
     return status.state === 'scheduled' ? 'запланировано на 9:00 МСК' : 'ожидает отправки';
   }
-  function loadReminders() {
+  function loadReminders(background) {
     var generation = ++REM_LOAD;
-    if (REM_ERROR) { REM_ERROR = false; render(); }
-    checklistRequest('/api/checklist/reminders?case_id=' + CASE.id, {}, function (r) { return r.json(); })
+    function current() { return generation === REM_LOAD && (background !== true || canRefresh()); }
+    if (REM_ERROR && background !== true) { REM_ERROR = false; render(); }
+    return checklistRequest('/api/checklist/reminders?case_id=' + CASE.id, {}, function (r) { return r.json(); })
       .then(function (j) {
-        if (generation !== REM_LOAD) return;
+        if (!current()) return;
         if (!j || !j.ok || !Array.isArray(j.items)) throw new Error('reminders');
-        REM = j.items; DECISION_DELIVERY = j.decisionDeliveryStatus || null; render();
-      }).catch(function () { if (generation === REM_LOAD) { REM_ERROR = true; render(); } });
+        REM_ERROR = false; REM = j.items; DECISION_DELIVERY = j.decisionDeliveryStatus || null; render();
+      }).catch(function () { if (current() && !REM_ERROR) { REM_ERROR = true; render(); } });
   }
 
+  // Keep unsaved input across local redraws only. A server reload replaces
+  // the row, so a draft cannot silently adopt a different expected deadline.
+  var deadlineDrafts = new WeakMap();
   function deadlineEditor(r) {
     if (r.savingDeadline) return el('div', 'meta', 'Сохраняю срок…');
     var box = el('details', 'remedit');
@@ -2236,6 +2251,13 @@ function checklistClient() {
     var label = el('label', 'cap');
     label.appendChild(el('span', '', 'Выполнить до'));
     var date = el('input', 'inp'); date.type = 'date'; date.min = r.date; date.value = r.deadline || '';
+    var draft = deadlineDrafts.get(r);
+    if (draft) { date.value = draft.value; box.open = draft.open; }
+    date.oninput = date.onchange = function () {
+      draft = { value: date.value, open: box.open };
+      deadlineDrafts.set(r, draft);
+    };
+    box.ontoggle = function () { if (draft) draft.open = box.open; };
     label.appendChild(date); box.appendChild(label);
     box.appendChild(el('div', 'meta', 'Дата напоминания сохранится. Повторного сообщения не будет.'));
     var save = el('button', 'sign', 'Сохранить срок'), remove = el('button', 'remclear', 'Убрать срок');
@@ -2257,11 +2279,13 @@ function checklistClient() {
             throw Object.assign(new Error('deadline'), { status:ack.status });
           }
           ++REM_LOAD;
+          deadlineDrafts.delete(r);
           var current = REM.find(function (item) { return item.id === r.id; });
           if (current) { current.deadline = value; current.savingDeadline = false; }
           haptic('ok'); render();
         }).catch(function (error) {
           r.savingDeadline = false;
+          if (error.status === 409 || error.status === 403) deadlineDrafts.delete(r);
           render();
           alertMsg(error.status === 409 ? 'Срок уже изменён. Проверьте актуальную дату в списке.' :
             error.status === 403 ? 'Изменение срока недоступно. Обновите чек-лист.' :
@@ -3113,17 +3137,35 @@ function checklistClient() {
     try {
       var update = await checklistRequest('/checklist/view?case_id=' + CASE.id + '&sync=1', {
         method:'POST', headers:{ 'Content-Type':'application/json' },
-        body:JSON.stringify({ case_id:CASE.id, revision:revision, note:note })
+        body:JSON.stringify({ case_id:CASE.id, revision:revision, note:note,
+          reminders:REM?.map(r => [r.id, r.deadline || null]) })
       }, function (response) { return response.ok ? response.json() : null; });
-      if (!update?.ok || update.changed !== true || update.case_id !== CASE.id ||
+      if (!update?.ok || generation !== editGeneration || revision !== checklistRevision || note !== noteBase || !canRefresh()) return;
+      if (update.changed === false) {
+        if (update.remindersChanged === true) await loadReminders(true);
+        return;
+      }
+      if (update.changed !== true || update.case_id !== CASE.id ||
           !Number.isSafeInteger(update.revision) || update.revision < revision ||
-          !update.data || typeof update.data !== 'object' || Array.isArray(update.data) ||
-          generation !== editGeneration || revision !== checklistRevision || note !== noteBase || !canRefresh()) return;
+          !update.data || typeof update.data !== 'object' || Array.isArray(update.data)) return;
+      if (update.data._stage === 'Архив' && !CFG.desktop) {
+        // The server renders restore controls and the current decision deadline
+        // only for archived cases. Do not reload over an unbacked reminder.
+        if ((REM_DRAFT.text || REM_DRAFT.deadline) &&
+            !sameSnapshot(JSON.parse(localStorage.getItem(reminderDraftKey) || 'null')?.draft, REM_DRAFT)) return;
+        CASE.archived = true;
+        root.inert = true;
+        window.location.reload();
+        return;
+      }
       var y = window.scrollY;
       root.querySelectorAll('.grp[id^="g-"]').forEach(function (section) {
         OPEN[section.id.slice(2)] = !section.classList.contains('closed');
       });
       D = CFG.data = update.data;
+      // Match the protected draft baseline from a fresh page without weakening
+      // the exact comparison used to recover a lost save acknowledgement.
+      if (update.noteProtected === true) D._workspaceNote = true;
       noteBase = D._comment || '';
       checklistRevision = CASE.revision = update.revision;
       CASE.archived = D._stage === 'Архив';
@@ -3133,6 +3175,7 @@ function checklistClient() {
       if (CASE.archived) setSt('ok', 'Архив · только чтение');
       // Mac navigation reapplies the active section in a MutationObserver.
       requestAnimationFrame(function () { if (generation === editGeneration) window.scrollTo(0, y); });
+      if (update.remindersChanged === true && !CASE.archived) await loadReminders(true);
     } catch (_) {
       // A missed read must never trigger the save retry or overwrite a draft.
     } finally { polling = false; }

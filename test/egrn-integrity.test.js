@@ -688,3 +688,89 @@ test('an administrator can bind a verified existing provider order without creat
     assert.ok(replies.some(value => /Существующий заказ привязан/.test(value)));
   } finally { await h.close(); }
 });
+
+test('a Telegram request for a cached large EGRN issues one fresh link in the original group even after a callback replay', pg, async () => {
+  const chat = { id: -100123, type: 'supergroup' }, from = { id: 222, first_name: 'Synthetic' };
+  const meta = { id: 'ad1a6dd8-3e25-450a-8be3-6c8c9786a4ef', name: 'large.pdf', mime: 'application/pdf', bytes: 100 * 1024 * 1024 };
+  const signed = [], links = [];
+  const h = await fixture({
+    largeDelivery: options => require('../src/bot/egrn-large-delivery').createLargeDelivery({
+      ...options,
+      store: { async get(id) { return id === meta.id ? meta : null; } },
+      makeUrl(id) {
+        signed.push(id);
+        return 'https://fixture.invalid/download/' + id + '?signature=fresh-' + signed.length;
+      },
+      telegram: {
+        async sendMessage(target, text, extra) {
+          links.push({ chat: Number(target), button: extra.reply_markup.inline_keyboard[0][0] });
+          return options.telegram.sendMessage(target, text, extra);
+        },
+      },
+    }),
+  });
+  try {
+    const order = await h.add({ status: 'done', filesSent: 1, card: 6, files: [{
+      key: 'large', kind: 'link', original_id: meta.id, name: meta.name, mime: meta.mime, bytes: meta.bytes,
+      chat: chat.id, id: 7, deliveries: [{ chat: chat.id, reply: 6, id: 7 }, { chat: 111, id: 8 }],
+    }] });
+    const pending = (await h.pool.query('INSERT INTO egrn_pending(cad_num,chat_id,src_msg_id) VALUES($1,$2,$3) RETURNING id', [CAD, chat.id, 90])).rows[0];
+    const data = 'eg:' + pending.id + ':kv';
+    const click = async () => {
+      const action = h.actions.findLast(a => a.pattern.test(data));
+      await action.handler({
+        from, chat, telegram: h.telegram, match: action.pattern.exec(data),
+        callbackQuery: { id: '1234567890123456789', data, from, message: { chat, message_id: 91, reply_to_message: { chat, message_id: 90, text: CAD } } },
+        async answerCbQuery() {}, async reply() {}, async editMessageReplyMarkup() {},
+      });
+    };
+    await click();
+    assert.equal(links.length, 1, 'A historical group receipt must not suppress the new download button');
+    assert.equal(links[0].chat, chat.id);
+    assert.equal(links[0].button.url, 'https://fixture.invalid/download/' + meta.id + '?signature=fresh-1');
+    await h.restartApi().qa.ensureTables();
+    await click();
+    assert.deepEqual(signed, [meta.id]);
+    assert.equal(links.length, 1);
+    assert.deepEqual(h.calls.messages.map(m => Number(m.chat)), [chat.id]);
+    assert.equal(h.calls.paid, 0);
+    assert.deepEqual(h.calls.status, []);
+    assert.deepEqual(h.calls.documents, []);
+    assert.deepEqual(h.calls.copies, []);
+    assert.equal((await h.row(order.id)).delivery_state.inflight, undefined);
+  } finally { await h.close(); }
+});
+
+test('migration protects old Telegram offers after cache expiry while a new offer can still place an order', pg, async () => {
+  const h = await fixture();
+  try {
+    const chat = { id: -100123, type: 'supergroup' }, from = { id: 222, first_name: 'Synthetic' };
+    const original = await h.add({ status: 'done', filesSent: 1, files: [{ key: 'pdf', chat: chat.id, id: 7 }] });
+    await h.pool.query("UPDATE egrn_orders SET created_at=NOW()-INTERVAL '31 days' WHERE id=$1", [original.id]);
+    // Recreate the pre-upgrade schema in the temporary database. The old
+    // button is recent enough to work, but its original has since expired.
+    await h.pool.query('ALTER TABLE egrn_pending DROP COLUMN handled_callbacks, DROP COLUMN cache_only');
+    const offer = async sourceId => (await h.pool.query(
+      'INSERT INTO egrn_pending(cad_num,chat_id,src_msg_id) VALUES($1,$2,$3) RETURNING id', [CAD, chat.id, sourceId]
+    )).rows[0].id;
+    const click = async (id, callbackId, messageId) => {
+      const data = 'eg:' + id + ':kv', action = h.actions.findLast(a => a.pattern.test(data)), replies = [];
+      await action.handler({
+        from, chat, telegram: h.telegram, match: action.pattern.exec(data),
+        callbackQuery: { id: callbackId, data, from, message: { chat, message_id: messageId } },
+        async answerCbQuery(text) { replies.push(text); }, async reply(text) { replies.push(text); }, async editMessageReplyMarkup() {},
+      });
+      return replies.join('\n');
+    };
+    const old = await offer(90);
+    await h.restartApi().qa.ensureTables();
+    const expired = await click(old, '1234567890123456791', 91);
+    assert.equal(h.calls.paid, 0, 'An old callback must not create a paid order on upgrade');
+    assert.match(expired, /пришлите|устарел|истёк/i);
+    const fresh = await offer(92);
+    await h.restartApi().qa.ensureTables();
+    const placed = await click(fresh, '1234567890123456792', 93);
+    assert.equal(h.calls.paid, 1, 'A new offer keeps its normal order action after another restart');
+    assert.match(placed, /заказана.*9001/i);
+  } finally { await h.close(); }
+});

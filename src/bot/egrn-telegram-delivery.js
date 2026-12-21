@@ -27,7 +27,7 @@ function confirmsOriginal(order, operation, receipt) {
   const chat = String(operation.target.chat), id = Number(receipt.message_id);
   if (receipt.chat?.id != null && /^-?[1-9]\d*$/.test(chat) && String(receipt.chat.id) !== chat) return false;
   if (chat.startsWith('@') && receipt.chat?.username != null && '@' + String(receipt.chat.username).toLowerCase() !== chat.toLowerCase()) return false;
-  return !(Array.isArray(order.file_msgs) ? order.file_msgs : []).some(record => sourceKey(record) !== operation.key &&
+  return !(Array.isArray(order.file_msgs) ? order.file_msgs : []).some(record => (order.explicitCopy || sourceKey(record) !== operation.key) &&
     (String(record.chat) === chat && Number(record.id) === id ||
       (Array.isArray(record.deliveries) ? record.deliveries : []).some(value => String(value.chat) === chat && Number(value.id) === id)));
 }
@@ -91,6 +91,7 @@ function createEgrnTelegramDelivery({ pool, env = process.env } = {}) {
     assertAvailable(order);
     await authorize(order, operation.target);
     const intent = { attempt: randomUUID(), key: operation.key, kind: operation.kind, target: operation.target, started_at: new Date().toISOString() };
+    if (order.explicitCopy) intent.explicitCopy = true;
     const reserved = await pool.query("UPDATE egrn_orders SET delivery_state=jsonb_set(COALESCE(delivery_state,'{}'::jsonb),'{inflight}',$1::jsonb,true),updated_at=NOW() WHERE id=$2 AND processing_token=$3 AND processing_until>NOW() AND NOT (COALESCE(delivery_state,'{}'::jsonb) ? 'inflight') RETURNING delivery_state", [JSON.stringify(intent), order.id, order.processing_token]);
     if (!reserved.rows.length) throw unknown();
     order.delivery_state = reserved.rows[0].delivery_state;
@@ -144,16 +145,27 @@ function createEgrnTelegramDelivery({ pool, env = process.env } = {}) {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const eligible = options.consumeOnly ? "status IN ('ordered','done')" : "status='done' AND files_sent<=0";
+      const eligible = options.consumeOnly ? "status IN ('ordered','done')" : "status='done'";
       const order = (await client.query("SELECT *,processing_until>NOW() AS active FROM egrn_orders WHERE id_statement=$1 AND "+eligible+" AND created_at>NOW()-INTERVAL '30 days' ORDER BY id DESC LIMIT 1 FOR UPDATE", [statementId])).rows[0];
       if (!order) { await client.query('COMMIT'); return { state: 'missing' }; }
       const checkpoint = state(order.delivery_state), cursors = state(checkpoint.retry_cursors), actor = String(actorId);
       await authorize({}, { chat: actor }, client);
       if (Number(cursors[actor] || 0) >= Number(messageId)) { await client.query('COMMIT'); return { state: 'replayed', order }; }
       checkpoint.retry_cursors = { ...cursors, [actor]: Number(messageId) };
+      // Consume even an early retry so replaying that command cannot unlock
+      // a later unconfirmed copy. Never reopen the original completed order.
+      if (order.files_sent > 0 && !checkpoint.inflight?.explicitCopy) {
+        await client.query('UPDATE egrn_orders SET delivery_state=$1 WHERE id=$2', [JSON.stringify(checkpoint), order.id]);
+        await client.query('COMMIT'); return { state: 'missing' };
+      }
       if (options.consumeOnly || order.active === true || checkpoint.inflight && !admins().includes(actor)) {
         await client.query('UPDATE egrn_orders SET delivery_state=$1 WHERE id=$2', [JSON.stringify(checkpoint), order.id]);
         await client.query('COMMIT'); return { state: options.consumeOnly || order.active === true ? 'busy' : 'admin_required' };
+      }
+      if (checkpoint.inflight?.explicitCopy) {
+        delete checkpoint.inflight;
+        await client.query('UPDATE egrn_orders SET delivery_state=$1 WHERE id=$2', [JSON.stringify(checkpoint), order.id]);
+        await client.query('COMMIT'); return { state: 'copy_unlocked' };
       }
       delete checkpoint.inflight;
       const result = await client.query("UPDATE egrn_orders SET files_sent=0,failures=0,retry_at=NULL,error=NULL,delivery_state=$1,processing_token=NULL,processing_until=NULL,updated_at=NOW() WHERE id=$2 RETURNING *", [JSON.stringify(checkpoint), order.id]);

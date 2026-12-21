@@ -13,12 +13,14 @@ async function loadRecipientAccess(db, client, creators = [], now = Date.now(), 
     // The owner and staff permissions must come from one statement snapshot.
     // Reusing an earlier case object could authorize its former lawyer after
     // reassignment while the staff lookup was waiting on PostgreSQL.
-    // A task can be completed while the staff lookup waits. Its active flag
-    // belongs to this final owner/staff snapshot, not a preceding SELECT.
+    // Both completion and deadline edits must be visible to the last
+    // owner/staff check before each recipient's message.
     const activeReminder = gate.reminderId != null;
-    const rows = client ? (await db.query(`SELECT to_jsonb(c) AS access_case,s.* FROM cases c
+    const rows = client ? (await db.query(`SELECT to_jsonb(c) AS access_case,s.*${activeReminder ? ',r.deadline AS reminder_deadline' : ''}
+      FROM cases c
+      ${activeReminder ? 'JOIN case_reminders r ON r.id=$3 AND r.case_id=c.id AND r.done=false' : ''}
       LEFT JOIN staff s ON s.tg_id=c.lawyer_tg_id OR s.tg_id=ANY($2::bigint[])
-      WHERE c.id=$1` + (activeReminder ? ' AND EXISTS (SELECT 1 FROM case_reminders r WHERE r.id=$3 AND r.case_id=c.id AND r.done=false)' : ''),
+      WHERE c.id=$1`,
     activeReminder ? [client.id,creatorIds,gate.reminderId] : [client.id,creatorIds])).rows : [];
     const current = rows[0]?.access_case || null;
     const ids = recipientIds([current?.lawyer_tg_id,...creatorIds]);
@@ -29,7 +31,8 @@ async function loadRecipientAccess(db, client, creators = [], now = Date.now(), 
     const allowed = activeReminder && paused ? [] : ids.filter(id => canAccessCase(rows.find(actor => String(actor.tg_id) === id), id, current));
     // Keep the full case snapshot separate: persisting it under delivery would
     // recursively duplicate that case's own delivery and handoff checkpoints.
-    return { client: current, access: { checked: true, checked_at: now, next_at: now+RETRY_MS, paused,
+    return { client: current, reminderDeadline: rows[0]?.reminder_deadline,
+      access: { checked: true, checked_at: now, next_at: now+RETRY_MS, paused,
       allowed, excluded: ids.filter(id => !allowed.includes(id)) } };
   } catch (_) {
     // Absence of current staff evidence never grants a send permission.

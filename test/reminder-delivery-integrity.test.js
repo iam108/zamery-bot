@@ -131,6 +131,34 @@ test('marking a case reminder done during its first delivery prevents sending it
   await h.reminders(); assert.deepEqual(h.deliveries.map(event => event.chat), ['808']);
 }));
 
+test('a deadline changed after delivery to the lawyer reaches the manager without repeating the first DM', pg, async () => fixture(async h => {
+  await h.db.exec("INSERT INTO case_reminders(id,case_id,remind_on,text,created_by,deadline) VALUES(1,17,'2026-11-05','Synthetic reminder',101,'2026-11-17')");
+  h.mutate(async event => {
+    if (event.chat === '808') await h.db.exec("UPDATE case_reminders SET deadline='2026-11-20' WHERE id=1");
+  });
+  await h.reminders();
+  await h.reminders();
+  assert.deepEqual(h.deliveries.map(event => event.chat), ['808', '101']);
+  assert.match(h.deliveries[0].text, /Выполнить до 17\.11\.2026/);
+  assert.equal((await h.getReminders()).items[0].deadline, '2026-11-20');
+  assert.match(h.deliveries[1].text, /Выполнить до 20\.11\.2026/);
+}));
+
+test('a deadline removed before final send authorization is not reported as still active', pg, async () => fixture(async h => {
+  await h.db.exec("INSERT INTO case_reminders(id,case_id,remind_on,text,created_by,deadline) VALUES(1,17,'2026-11-05','Synthetic reminder',808,'2026-11-17')");
+  let removed = false;
+  h.beforeQuery(async (sql, params) => {
+    if (!removed && sql.startsWith('UPDATE case_reminders SET delivery=') && JSON.parse(params[0])._attempts?.['808']?.state === 'sending') {
+      removed = true; await h.db.exec('UPDATE case_reminders SET deadline=NULL WHERE id=1');
+    }
+  });
+  await h.reminders();
+  assert.equal(removed, true);
+  assert.equal(h.deliveries.length, 1);
+  assert.equal((await h.getReminders()).items[0].deadline, null);
+  assert.match(h.deliveries[0].text, /Без срока выполнения/);
+}));
+
 test('Telegram sends at the reminder date and displays the actual deadline only when supplied',pg,async()=>fixture(async h=>{
   await h.db.exec("INSERT INTO case_reminders(id,case_id,remind_on,text,created_by,deadline) VALUES(1,17,'2026-11-05','First',808,'2026-11-17'),(2,17,'2026-11-05','Second',808,NULL),(3,17,'2026-11-06','Third',808,'2026-11-15')");
   await h.reminders();
@@ -265,7 +293,8 @@ test('case reminder concurrency keeps one intent/send per recipient while anothe
 }));
 
 test('web reminder labels disclose unknown/partial delivery and never promise 9:00 for an overdue pending task', () => {
-  const start = source.indexOf('  function reminderStatusLabel('), end = source.indexOf('  function loadReminders()',start);
+  const start = source.indexOf('  function reminderStatusLabel('), end = source.indexOf('  function loadReminders(',start);
+  assert.ok(start >= 0 && end > start);
   const context = vm.createContext({ Date, mskToday: () => '2026-11-05' });
   vm.runInContext(source.slice(start,end),context);
   const unknown = context.reminderStatusLabel({ state: 'unknown', nextAt: '2026-11-05T10:40:00Z' });

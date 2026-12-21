@@ -327,6 +327,11 @@ function ensureTables() {
         src_msg_id BIGINT,
         created_at TIMESTAMPTZ DEFAULT NOW()
       );
+      ALTER TABLE egrn_pending ADD COLUMN IF NOT EXISTS handled_callbacks TEXT[] NOT NULL DEFAULT '{}';
+      -- Existing buttons may already have returned a free copy. Only a
+      -- newly created offer may start an order if its cached file is gone.
+      ALTER TABLE egrn_pending ADD COLUMN IF NOT EXISTS cache_only BOOLEAN NOT NULL DEFAULT true;
+      ALTER TABLE egrn_pending ALTER COLUMN cache_only SET DEFAULT false;
     `).catch(function (e) { ready = null; throw e; });
   }
   return ready;
@@ -737,18 +742,33 @@ function setupEgrn(bot, monitor) {
       const cbChat = ctx.callbackQuery && ctx.callbackQuery.message && ctx.callbackQuery.message.chat ? ctx.callbackQuery.message.chat.id : ctx.from.id;
       if (!(await canOrder(ctx.from.id, cbChat))) return ctx.answerCbQuery('Нет доступа к заказу выписок', { show_alert: true });
       if (!configured()) return ctx.answerCbQuery('Нет доступов к API ЕГРН в Railway (EGRN_TOKEN, EGRN_DECLARANT_ID)', { show_alert: true });
-      const p = (await pool.query('SELECT * FROM egrn_pending WHERE id=$1', [ctx.match[1]])).rows[0];
-      if (!p) return ctx.answerCbQuery('Кнопка устарела, пришлите номер ещё раз', { show_alert: true });
-      const typeDoc = TYPE_DOC;
+      // Telegram can replay the same update after a restart. A second click
+      // on the same button has a different callback ID and is a new request.
+      await ensureTables();
+      const force = !!ctx.match[3];
+      const callback = ctx.callbackQuery.id || 'legacy:' + cbChat + ':' + force;
+      const p = (await pool.query(`UPDATE egrn_pending SET handled_callbacks=array_append(handled_callbacks,$2::text)
+        WHERE id=$1 AND (chat_id IS NULL OR chat_id=$3) AND created_at>NOW()-INTERVAL '30 days'
+          AND NOT ($2::text=ANY(handled_callbacks)) RETURNING *`, [ctx.match[1], callback, cbChat])).rows[0];
+      if (!p) return ctx.answerCbQuery('Запрос уже обработан или кнопка устарела.', { show_alert: true });
 
       await ctx.answerCbQuery('Проверяю заказ…');
-      const result = await attachOrOrder({ cad: p.cad_num, label: p.label, order: true,
-        orderedBy: ctx.from.id, orderedName: nameOf(ctx.from), force: !!ctx.match[3],
-        requestKey: ctx.match[3] ? 'telegram:' + p.id : null,
+      const result = await attachOrOrder({ cad: p.cad_num, label: p.label, order: force || !p.cache_only,
+        orderedBy: ctx.from.id, orderedName: nameOf(ctx.from), force,
+        requestKey: force ? 'telegram:' + p.id : null,
+        telegramCopy: force ? null : { pendingId: p.id, chat: cbChat, reply: p.src_msg_id },
         targets: [{ chat: cbChat }], note: 'Заказ из Telegram' });
+      if (result.result === 'copy_busy') return ctx.reply('Выписка по ' + p.cad_num + ' сейчас обрабатывается. Если файл не появится, повторите запрос через минуту. Новый заказ не создавался.');
+      if (result.result === 'copy_failed') return ctx.reply('Не удалось подтвердить отправку выписки по ' + p.cad_num + '. Новый платный заказ не создавался. ' +
+        (result.uncertain ? 'Проверьте чат. Если файла нет, обратитесь к администратору с номером заказа №' + result.id + '.' : 'Повторите запрос готовой выписки позже.'));
+      if (result.result === 'none' && p.cache_only) return ctx.reply('Кнопка устарела. Готовая выписка недоступна. Новый заказ не создавался. Для нового заказа пришлите кадастровый номер ещё раз.');
       if (result.result === 'attached') {
-        return ctx.reply('Готовая выписка отправлена выше. Новую выписку заказывать не потребовалось.' + budgetSuffix(cbChat, result.budget_text), {
-          reply_markup: { inline_keyboard: [[{ text: 'Заказать новую выписку ещё раз', callback_data: 'eg:' + p.id + ':' + ctx.match[2] + ':force' }]] },
+        if (force) return ctx.reply('Этот заказ уже обработан. Повторный заказ не создавался.');
+        const date = new Date(result.orderedAt).toLocaleDateString('ru-RU', { timeZone: 'Europe/Moscow' });
+        return ctx.reply('Готовая выписка отправлена в этот чат.\n' + result.cad + ' · заказ №' + result.id + ' от ' + date +
+          '\nНовый платный заказ не создавался.' + budgetSuffix(cbChat, result.budget_text), {
+          reply_parameters: { message_id: result.messageId, allow_sending_without_reply: true },
+          reply_markup: { inline_keyboard: [[{ text: 'Заказать новую выписку · платно', callback_data: 'eg:' + p.id + ':' + ctx.match[2] + ':force' }]] },
         });
       }
       if (result.result === 'uncertain') return ctx.reply(result.packet_warning + budgetSuffix(cbChat, result.budget_text));
@@ -970,6 +990,7 @@ function setupEgrn(bot, monitor) {
     let rows = [];
     try {
       rows = (await pool.query("SELECT * FROM egrn_orders WHERE status IN ('ordered','done') AND files_sent = 0 AND (processing_until IS NULL OR processing_until<=NOW()) AND (retry_at IS NULL OR retry_at <= NOW()) AND ((status='ordered' AND created_at > NOW() - INTERVAL '" + MAX_POLL_HOURS + " hours') OR (status='done' AND created_at > NOW() - INTERVAL '30 days'))" +
+        " AND (delivery_state->'inflight'->>'explicitCopy') IS NULL" +
         (onlyId ? ' AND id=$1' : '') + ' ORDER BY updated_at NULLS FIRST,id LIMIT 20', onlyId ? [onlyId] : undefined)).rows;
     } catch (e) { console.error('egrn poll:', e.message); return false; }
     for (const candidate of rows) {
@@ -978,6 +999,7 @@ function setupEgrn(bot, monitor) {
       const lease = keepDeliveryAlive(o);
       let source;
       try {
+        if (o.delivery_state?.inflight?.explicitCopy) continue;
         telegramDelivery().assertAvailable(o);
         o.budget_text = await budgetText(o);
         if (await resumeLargeDelivery(o)) continue;
@@ -1131,6 +1153,7 @@ function setupEgrn(bot, monitor) {
       if (decision.state==='busy') return ctx.reply('Доставка этой выписки уже выполняется. Повторите команду после её завершения.');
       if (decision.state==='admin_required') return ctx.reply('Результат прошлой отправки не подтверждён. Проверьте сообщения в чате; повтор может разрешить администратор новой командой /egrn_retry.');
       if (decision.state==='invalid') return ctx.reply('Не удалось подтвердить сообщение команды. Отправьте новую команду /egrn_retry.');
+      if (decision.state==='copy_unlocked') return ctx.reply('Повторная выдача разрешена. Если файла нет в чате, нажмите исходную кнопку запроса. Автоматической пересылки не будет.');
       if (decision.state!=='ready') return ctx.reply('Нет готовой недоставленной выписки с таким номером за последние 30 дней.');
       const order = decision.order;
       await ctx.reply('Разрешён повтор доставки готовой выписки. Проверьте ранее полученные сообщения: при потерянном ответе Telegram возможен повтор файла. Новый платный заказ не создаётся.');
@@ -1155,21 +1178,25 @@ async function checkCopyTarget(options, destination) {
   }
 }
 async function copyNativeOriginal(record, destination, options) {
-  const copy = () => telegramDelivery().send(options.deliveryOrder, {kind:'native-copy',key:sourceKey(record),target:destination}, async recheck => {
+  const copy = (useFileId = false) => telegramDelivery().send(options.deliveryOrder, {kind:'native-copy',key:sourceKey(record),target:destination}, async recheck => {
     await checkCopyTarget(options, destination);
     const accounting=options.budgetText ? await messageBudgetText(destination.chat) : '';
     await checkCopyTarget(options,destination);
     if(recheck)await recheck();
     // Override the source caption in the measurements chat so a cached copy
     // cannot inherit accounting text from the EGRN chat's original.
-    return tgApi.callApi('copyMessage', Object.assign({ chat_id: destination.chat, from_chat_id: record.chat, message_id: record.id },
-      options.budgetText || isMeasurementsChat(destination.chat) ? { caption: budgetCaption('📄 ' + String(record.name || 'Выписка ЕГРН'), accounting) } : {},
-      destination.reply ? { reply_parameters: { message_id: Number(destination.reply), allow_sending_without_reply: true } } : {}));
+    const extra = {};
+    if (options.budgetText || isMeasurementsChat(destination.chat)) extra.caption = budgetCaption('📄 ' + String(record.name || 'Выписка ЕГРН'), accounting);
+    if (destination.reply) extra.reply_parameters = { message_id: Number(destination.reply), allow_sending_without_reply: true };
+    if (useFileId) return tgApi.sendDocument(destination.chat, record.file_id, extra);
+    return tgApi.callApi('copyMessage', { chat_id: destination.chat, from_chat_id: record.chat, message_id: record.id, ...extra });
   });
   try { return await copy(); }
   catch (error) {
     const missing = Number(error.response?.error_code) === 400 && /message to copy not found/i.test(error.response?.description || error.message || '');
     if (!missing || typeof record.file_id !== 'string' || !record.file_id || typeof tgApi.sendDocument !== 'function') throw error;
+    // A one-off request must never re-post a missing source in another chat.
+    if (options.deliveryOrder?.explicitCopy) return copy(true);
     // A deleted message does not delete Telegram's reusable original. Repair
     // only this exact file and retain its original reference identity.
     const originChat = record.chat, originId = record.id, key = sourceKey(record);
@@ -1260,7 +1287,9 @@ async function copyFiles(fileMsgs, targets, options = {}) {
 async function deliverCachedCopy(order, targets, copyOptions = {}) {
   const records = Array.isArray(order.file_msgs) ? order.file_msgs : [];
   const confirmed = { ...copyOptions.confirmed };
-  for (const record of records) {
+  // Automatic retries share the original receipts. A new button press needs
+  // a fresh receipt, but only once per file within this specific request.
+  if (!order.explicitCopy) for (const record of records) {
     const key = sourceKey(record);
     if (record.kind !== 'link' && record.chat && record.id) confirmed[fileReceiptKey(record.chat, key)] = true;
     for (const receipt of Array.isArray(record.deliveries) ? record.deliveries : []) {
@@ -1268,6 +1297,7 @@ async function deliverCachedCopy(order, targets, copyOptions = {}) {
     }
   }
   for (const target of targets) for (const record of records) {
+    if (order.explicitCopy && record.document_kind === 'xml' && canonicalChat(target.chat) !== canonicalChat(record.chat)) continue;
     await renewDelivery(order);
     await copyFiles([record], [target], { ...copyOptions, deliveryOrder:order, budgetText: true, strict: true, confirmed,
       onSourceRepaired: () => persistFileRecords(order, records),
@@ -1284,6 +1314,35 @@ async function deliverCachedCopy(order, targets, copyOptions = {}) {
     });
   }
   return records;
+}
+
+// Do not reopen an existing order or add any recipients to the poller just
+// because someone asked for a copy of the statement in Telegram.
+async function replyWithCachedStatement(order, request) {
+  const failed = { result: 'copy_failed', id: order.id_statement };
+  try {
+    const pending = await pool.query('UPDATE egrn_pending SET cache_only=true WHERE id=$1 RETURNING id', [request.pendingId]);
+    if (!pending.rows.length) return failed;
+    const leased = await claimDelivery(order.id);
+    if (!leased) return { result: 'copy_busy' };
+    const lease = keepDeliveryAlive(leased);
+    try {
+      telegramDelivery().assertAvailable(leased);
+      if (!hasReusableFiles(leased)) return failed;
+      leased.explicitCopy = true;
+      const target = { chat: request.chat, ...(request.reply ? { reply: Number(request.reply) } : {}) };
+      let messageId;
+      await deliverCachedCopy(leased, [target], {
+        onCopied(key, message) { messageId ||= Number(message?.message_id); }
+      });
+      if (!messageId) return failed;
+      return { result: 'attached', cad: leased.cad_num, id: leased.id_statement, orderedAt: leased.created_at,
+        messageId, budget_text: await readBudgetText() };
+    } finally { await lease.close(); }
+  } catch (error) {
+    console.error('egrn cached reply:', error.code || 'unavailable');
+    return { ...failed, uncertain: error.uncertain === true };
+  }
 }
 
 function uncertainOrder(order, cad) {
@@ -1325,6 +1384,9 @@ async function attachOrOrder(opts) {
   if (prev.status === 'order_unknown') return budgetResult(uncertainOrder(await mergeTargets(prev, opts.targets), cad), prev);
   if (prev.status === 'ordering') { await mergeTargets(prev, opts.targets); return budgetResult({ result: 'waiting', cad }, prev); }
   if (prev.status === 'failed') return budgetResult({ result: 'unavailable', cad, id: prev.id_statement }, prev);
+  if (opts.telegramCopy && (prev.files_sent > 0 || hasReusableFiles(prev) || prev.delivery_state?.inflight?.explicitCopy)) {
+    return replyWithCachedStatement(prev, opts.telegramCopy);
+  }
   if (prev.delivery_state?.inflight && new Date(prev.processing_until).getTime()>Date.now()) {
     await mergeTargets(prev,opts.targets);
     return budgetResult({result:'waiting',cad},prev);

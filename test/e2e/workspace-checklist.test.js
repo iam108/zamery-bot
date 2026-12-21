@@ -152,6 +152,48 @@ test('Already open Telegram and Mac forms sync answers, stages and note-only edi
   assert.equal(writes,2);
 });
 
+for (const changedNote of [false, true]) test('Lost checklist ACK after Mac note sync: ' +
+  (changedNote ? 'keep a genuine note conflict' : 'recognize an already saved draft'), { timeout: 30000 }, async t => {
+  const id = await seed(), token = await pair(), tg = await telegram(t,id);
+  async function editNote(expectedNote, note) {
+    const response = await fetch(service.origin + '/api/workspace/cases/' + id + '/note', {
+      method:'PATCH', headers:{ 'Content-Type':'application/json', Authorization:'Bearer ' + token },
+      body:JSON.stringify({ note, expectedNote })
+    });
+    assert.equal(response.status,200);
+  }
+  await editNote('Черновик юриста','Из карточки Mac');
+  assert.equal((await sync(tg)).changed,true);
+  await tg.waitForFunction(() => document.querySelector('#lawyer-note').value === 'Из карточки Mac');
+  let committed = false;
+  await tg.route('**/api/checklist/save', async route => {
+    // Drop the first acknowledgement and any close-time retries.
+    if (!committed) {
+      const response = await route.fetch();
+      committed = (await response.json()).ok;
+    }
+    return route.abort();
+  });
+  await button(tg.locator('#g-passport'),'Собственность').click();
+  await tg.locator('#st').click();
+  await tg.locator('#st.err').waitFor();
+  assert.equal(committed,true);
+  assert.equal((await stored(id)).data.basis,'Собственность');
+  if (changedNote) await editNote('Из карточки Mac','Новая заметка');
+  await tg.reload();
+  await tg.locator('#st.err,#st.ok').waitFor();
+  const draft = await tg.evaluate(id => localStorage.getItem('zamery_cl_' + id),id);
+  if (changedNote) {
+    assert.match(await tg.locator('#st').innerText(),/изменился в другом окне/);
+    assert.equal(JSON.parse(draft).d._comment,'Из карточки Mac');
+    assert.equal((await stored(id)).data._comment,'Новая заметка');
+  } else {
+    assert.equal(await tg.locator('#st').innerText(),'Сохранено');
+    assert.equal(await tg.locator('#lawyer-note').inputValue(),'Из карточки Mac');
+    assert.equal(draft,null);
+  }
+});
+
 test('Only visible idle forms poll every 25 seconds, with a remote archive switching Telegram to read-only', { timeout: 60000 }, async t => {
   const id = await seed(), token = await pair(), mac = await desktop(t,id,token), tg = await telegram(t,id);
   await tg.clock.install();
@@ -205,6 +247,62 @@ test('A delayed poll cannot replace a focused draft or reset the conflict baseli
   assert.equal(await mac.evaluate(() => document.activeElement.id),'lawyer-note');
   assert.equal((await stored(id)).data.basis,'Собственность');
   assert.match(await mac.locator('#st').innerText(),/изменился в другом окне/);
+});
+
+test('A Telegram deadline edit and completion reach an idle Mac checklist without an answer save', { timeout: 30000 }, async t => {
+  const id = await seed(), token = await pair();
+  await service.pool.query("INSERT INTO case_reminders(case_id,text,remind_on,deadline,created_by) VALUES($1,'Synthetic task','2090-02-01','2090-02-02',$2)", [id, LAWYER]);
+  const mac = await desktop(t, id, token), tg = await telegram(t, id);
+  const row = mac.locator('.remrow'), source = tg.locator('.remrow');
+  await row.getByText('Выполнить до 02.02.2090', { exact:true }).waitFor();
+  await source.getByText('Изменить срок', { exact:true }).click();
+  await source.getByLabel('Выполнить до', { exact:true }).fill('2090-02-09');
+  await button(source, 'Сохранить срок').click();
+  await source.getByText('Выполнить до 09.02.2090', { exact:true }).waitFor();
+  assert.equal((await snapshot(token)).tasks.find(task => task.clientID === String(id)).deadline, '2090-02-09');
+  await sync(mac);
+  await row.getByText('Выполнить до 09.02.2090', { exact:true }).waitFor({ timeout:3000 });
+  assert.deepEqual(await sync(mac), { ok:true, changed:false });
+  await source.locator('.remx').click();
+  await source.waitFor({ state:'detached' });
+  await sync(mac, 'visibilitychange');
+  await row.waitFor({ state:'detached', timeout:3000 });
+  assert.equal((await stored(id)).checklist_revision, 0);
+});
+
+test('A delayed background reminder list cannot replace the deadline being edited', { timeout: 30000 }, async t => {
+  const id = await seed(), token = await pair();
+  await service.pool.query("INSERT INTO case_reminders(case_id,text,remind_on,deadline,created_by) VALUES($1,'First','2090-02-01','2090-02-02',$2)", [id, LAWYER]);
+  const mac = await desktop(t, id, token);
+  const rows = mac.locator('.remrow');
+  await rows.first().waitFor();
+  await service.pool.query("INSERT INTO case_reminders(case_id,text,remind_on,created_by) VALUES($1,'Second','2090-03-01',$2)", [id, LAWYER]);
+  let release, held = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  const url = service.origin + '/api/checklist/reminders?case_id=' + id;
+  await mac.route(url, async route => {
+    const response = await route.fetch({ headers:headers(token, id), maxRedirects:0 });
+    held = true;
+    await gate;
+    await route.fulfill({ response });
+  }, { times:1 });
+  const field = rows.first().getByLabel('Выполнить до', { exact:true });
+  let pending;
+  try {
+    assert.equal((await sync(mac)).remindersChanged, true);
+    await until(() => held, 'The changed reminder list is still in flight');
+    await rows.first().getByText('Изменить срок', { exact:true }).click();
+    await field.fill('2090-02-08');
+    pending = mac.waitForResponse(url);
+  } finally { release(); }
+  await (await pending).finished();
+  await mac.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+  assert.equal(await field.inputValue(), '2090-02-08');
+  await button(rows.first(), 'Сохранить срок').click();
+  await rows.first().getByText('Выполнить до 08.02.2090', { exact:true }).waitFor();
+  await sync(mac);
+  await rows.nth(1).getByText('Second').waitFor();
+  assert.equal((await snapshot(token)).tasks.find(task => task.clientID === String(id)).deadline, '2090-02-08');
 });
 
 test('Mac checklist autosaves real answers and notes, updates the workspace and opens identically in Telegram', { timeout: 60000 }, async t => {
@@ -364,4 +462,72 @@ test('Mac retries an interrupted reminders load without closing the checklist', 
     return group && !/Загружаю|Не удалось обновить/.test(group.textContent) && group.querySelector('input');
   });
   assert.equal((await stored(id)).data._comment, 'Черновик юриста');
+});
+
+test('Telegram can restore a case archived on Mac without losing a reminder draft or resaving the checklist', { timeout: 60000 }, async t => {
+  const id = await seed(), mac = await desktop(t, id, await pair()), tg = await telegram(t, id);
+  const draft = tg.getByPlaceholder('О чём напомнить');
+  await draft.fill('Черновик до архивирования');
+  await draft.blur();
+  let writes = 0, reloads = 0;
+  tg.on('request', request => {
+    if (request.url().endsWith('/api/checklist/save')) writes++;
+    if (request.isNavigationRequest()) reloads++;
+  });
+  await mac.evaluate(() => { window.lrsReload = archived => { window.archived = archived; }; });
+  await mac.locator('#lawyer-note').fill('Изменено на Mac');
+  await button(mac.locator('#g-stage'), 'Архив').click();
+  await button(mac.locator('#archive-prompt'), 'Убрать в архив').click();
+  await mac.waitForFunction(() => window.archived === true);
+  const archived = await stored(id);
+  assert.equal(archived.data._stage, 'Архив');
+  // A second tab can replace the backup while this draft is still open.
+  const draftKey = 'zamery_reminder_' + id + '_' + LAWYER;
+  const backup = await tg.evaluate(key => {
+    const saved = localStorage.getItem(key);
+    localStorage.removeItem(key);
+    return saved;
+  }, draftKey);
+  assert.ok(backup);
+  assert.equal((await sync(tg)).data._stage, 'Архив');
+  assert.equal(await draft.inputValue(), 'Черновик до архивирования');
+  assert.equal(reloads, 0);
+  await tg.evaluate(([key, value]) => localStorage.setItem(key, value), [draftKey, backup]);
+  await Promise.all([tg.waitForResponse(isSync), tg.evaluate(() => window.dispatchEvent(new Event('focus')))]);
+  await tg.locator('#case-restore').waitFor();
+  assert.equal(await tg.locator('#lawyer-note').isEditable(), false);
+  assert.equal(await tg.locator('#lawyer-note').inputValue(), 'Изменено на Mac');
+  assert.equal(reloads, 1);
+  await tg.locator('#case-restore').click();
+  await tg.locator('#case-action-confirm').click();
+  await draft.waitFor();
+  assert.equal(await draft.inputValue(), 'Черновик до архивирования');
+  const restored = await stored(id);
+  assert.equal(restored.data._stage, 'Сбор документов');
+  assert.equal(restored.data._comment, 'Изменено на Mac');
+  assert.deepEqual(restored.data._handoff, archived.data._handoff);
+  assert.equal(restored.checklist_revision, archived.checklist_revision + 1);
+  assert.equal(writes, 0);
+});
+
+test('an unsaved deadline survives a checklist redraw without silently replacing a concurrent edit', { timeout: 60000 }, async t => {
+  const id = await seed();
+  await service.pool.query("INSERT INTO case_reminders(case_id,text,remind_on,deadline,created_by) VALUES($1,'Synthetic task','2090-02-01','2090-02-02',$2)", [id, LAWYER]);
+  const tg = await telegram(t, id), row = tg.locator('.remrow');
+  await row.getByText('Изменить срок', { exact: true }).click();
+  const field = row.getByLabel('Выполнить до', { exact: true });
+  await field.fill('2090-02-20');
+  await button(tg.locator('#g-passport'), 'Собственность').click();
+  assert.equal(await field.inputValue(), '2090-02-20');
+  assert.equal(await field.isVisible(), true);
+  await row.getByText('Выполнить до 02.02.2090', { exact: true }).waitFor();
+  await service.pool.query("UPDATE case_reminders SET deadline='2090-02-09' WHERE case_id=$1", [id]);
+  const [response] = await Promise.all([
+    tg.waitForResponse(r => r.url().endsWith('/api/checklist/reminders') && r.request().method() === 'POST'),
+    button(row, 'Сохранить срок').click(),
+  ]);
+  assert.equal(response.request().postDataJSON().expectedDeadline, '2090-02-02');
+  assert.equal(response.status(), 409);
+  await row.getByText('Выполнить до 09.02.2090', { exact: true }).waitFor();
+  assert.equal(await field.inputValue(), '2090-02-09');
 });
