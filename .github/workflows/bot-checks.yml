@@ -70,7 +70,18 @@ jobs:
 
       - name: Install Chromium and Linux browser dependencies
         timeout-minutes: 10
-        run: npx --no-install playwright install --with-deps chromium 2>&1 | tee test-results/logs/chromium-install.log
+        run: |
+          # Let APT move on from a stalled mirror before the step times out.
+          apt_config=$(sudo mktemp /etc/apt/apt.conf.d/99-bot-checks-XXXXXXXX)
+          trap 'sudo rm -f -- "$apt_config"' EXIT
+          printf '%s\n' 'Acquire::http::Timeout "8";' 'Acquire::https::Timeout "15";' \
+            'Acquire::Retries "1";' 'Acquire::Languages "none";' | sudo tee "$apt_config" >/dev/null
+          log=test-results/logs/chromium-install.log
+          if ! npx --no-install playwright install-deps chromium 2>&1 | tee "$log"; then
+            echo 'Retrying Linux dependency installation once' | tee -a "$log"
+            npx --no-install playwright install-deps chromium 2>&1 | tee -a "$log"
+          fi
+          npx --no-install playwright install chromium 2>&1 | tee -a "$log"
 
       - name: Run real browser journeys against local fixtures
         timeout-minutes: 10
