@@ -14,7 +14,9 @@ function client(caseId) {
       const deadline = new Promise((_, reject) => {
         timer = setTimeout(() => { timedOut = true; controller?.abort(); reject(new Error('deadline')); }, 20000);
       });
-      const request = fetch('/checklist/view?case_id=' + encodeURIComponent(caseId), {
+      const params = new URLSearchParams(location.search);
+      const share = params.has('shared') ? '&shared=' + encodeURIComponent(params.get('shared')) : '';
+      const request = fetch('/checklist/view?case_id=' + encodeURIComponent(caseId) + share, {
         method: 'POST', cache: 'no-store', ...(controller ? { signal: controller.signal } : {})
       }).then(async response => ({ response, body: await response.text() }));
       const { response, body } = await Promise.race([request, deadline]);

@@ -531,3 +531,23 @@ test('an unsaved deadline survives a checklist redraw without silently replacing
   await row.getByText('Выполнить до 09.02.2090', { exact: true }).waitFor();
   assert.equal(await field.inputValue(), '2090-02-09');
 });
+
+test('Mac uses the existing authenticated checklist transport to share a saved note and revoke access', { timeout:30000 },async t => {
+  const id = await seed(), token = await pair(), mac = await desktop(t,id,token);
+  const start = service.messages.length;
+  await mac.locator('#g-rem .remadd').waitFor({state:'attached'});
+  await mac.locator('#lawyer-note').fill('Актуальный текст с Mac');
+  await button(mac,'Поделиться').click();
+  await mac.getByRole('button',{name:/Manager A/}).click();
+  await button(mac,'Отправить в Telegram').click();
+  await mac.getByText(/Бот отправил кнопку в Telegram/).waitFor();
+  assert.equal((await stored(id)).data._comment,'Актуальный текст с Mac');
+  assert.equal(service.messages.length,start+1);
+  assert.equal(String(service.messages[start].args[0]), '2001');
+  await button(mac,'Закрыть').click();
+  await button(mac,'Поделиться').click();
+  await mac.getByRole('button',{name:/Manager A.*Есть доступ/}).click();
+  await button(mac,'Отозвать доступ').click();
+  await mac.getByText(/Доступ отозван/).waitFor();
+  assert.equal((await service.pool.query('SELECT recipient FROM checklist_shares WHERE case_id=$1',[id])).rows.length,0);
+});

@@ -11,7 +11,7 @@ const digest = token => createHash('sha256').update(token).digest('base64url');
 before(async () => {
   previousAdmins = process.env.ADMIN_TG_IDS;
   process.env.ADMIN_TG_IDS = LAWYER + ',2001';
-  service = await createService({ master: true, privateChats: [2001] });
+  service = await createService({ master: true, privateChats: [2001, 3002] });
   await service.pool.query(require('../src/web/workspace').SESSION_DDL);
   await service.pool.query("INSERT INTO staff(tg_id,name,role,approved) VALUES(3002,'Other synthetic lawyer','lawyer',true),(3003,'Former lawyer','lawyer',false)");
 });
@@ -66,6 +66,76 @@ test('Mac checklist uses the assigned lawyer only, even when the Telegram identi
   await service.pool.query(`UPDATE cases SET data='{"_stage":"Архив"}',lawyer_tg_id=$2 WHERE id=$1`, [id, LAWYER]);
   assert.equal((await call(token, id, view(id))).status, 404);
   assert.equal((await call(token, id, view(id) + '&manage=1', { action:'archive_client' })).status, 404);
+});
+
+test('Mac can manage invitations for an assigned checklist without giving the reader Mac access to the case', async () => {
+  const token = await session(), reader = await session(3002), id = await seed();
+  const initial = await row(id), count = service.messages.length;
+  const list = { case_id:id, action:'share_list' };
+  const grant = { case_id:id, action:'share_grant', recipient:'3002', expectedShare:null };
+  const person = async () => {
+    const result = await call(token, id, request, list);
+    assert.equal(result.status, 200, result.text);
+    return result.data.people.find(item => item.id === grant.recipient);
+  };
+  assert.equal((await person()).share, null);
+  const response = await call(token, id, request, grant);
+  assert.equal(response.data.notified, true, response.text);
+  const share = response.data.share;
+  assert.ok(share);
+  assert.equal((await person()).share, share);
+  assert.equal(service.messages.length, count + 1);
+  assert.equal(String(service.messages[count].args[0]), grant.recipient);
+  const shared = view(id) + '&shared=' + share;
+  const revoke = { ...grant, action:'share_revoke', expectedShare:share };
+  // The invitation needs a Telegram launch even for a valid Mac account.
+  for (const actor of [token, reader]) assert.equal((await call(actor, id, shared)).status, 400);
+  for (const [path, body] of [[view(id)], [save, answers(id)], [request, list], [request, revoke]]) {
+    assert.equal((await call(reader, id, path, body)).status, 404);
+  }
+  const snapshot = await call(reader, null, '/api/workspace/snapshot', undefined, 'GET');
+  assert.equal(snapshot.status, 200);
+  assert.ok(!snapshot.data.clients.some(client => client.id === String(id)));
+  assert.equal((await call(token, id, request, revoke)).data.ok, true);
+  assert.equal((await person()).share, null);
+  assert.deepEqual(await row(id), initial);
+  assert.equal(service.messages.length, count + 1);
+});
+
+test('Mac sharing rejects mismatched cases, foreign assignments and invalid sessions before sending', async () => {
+  const token = await session(), id = await seed(), other = await seed(), foreign = await seed(3002);
+  const revoked = await session(), count = service.messages.length;
+  await service.pool.query('UPDATE workspace_sessions SET revoked_at=NOW() WHERE token_digest=$1', [digest(revoked)]);
+  const grant = { case_id:id, action:'share_grant', recipient:'2001', expectedShare:null };
+  for (const [actor, target, body, expected] of [
+    [token, null, grant, 400], [token, other, grant, 400],
+    [token, id, { ...grant, case_id:foreign }, 400], [token, foreign, { ...grant, case_id:foreign }, 404],
+    [await session(3002), id, grant, 404], [await session(2001), id, grant, 403],
+    [revoked, id, grant, 401], [randomBytes(32).toString('base64url'), id, grant, 401]
+  ]) assert.equal((await call(actor, target, request, body)).status, expected);
+  assert.equal((await call(token, id, request, grant, 'POST', { Authorization:'' })).status, 401);
+  assert.equal((await call(token, id, request, grant, 'POST', { 'X-Tg-U':String(LAWYER) })).status, 401);
+  assert.equal(service.messages.length, count);
+});
+
+test('Mac sharing rechecks a session revoked after authorization but before the grant transaction', async () => {
+  const token = await session(), id = await seed(), count = service.messages.length;
+  const connect = service.pool.connect;
+  let revoked = false;
+  service.pool.connect = async () => {
+    if (!revoked) {
+      revoked = true;
+      await service.pool.query('UPDATE workspace_sessions SET revoked_at=NOW() WHERE token_digest=$1', [digest(token)]);
+    }
+    return connect();
+  };
+  const body = { case_id:id, action:'share_grant', recipient:'3002', expectedShare:null };
+  try { assert.equal((await call(token, id, request, body)).status, 403); }
+  finally { service.pool.connect = connect; }
+  assert.equal(revoked, true);
+  assert.equal(service.messages.length, count);
+  const list = await call(await session(), id, request, { case_id:id, action:'share_list' });
+  assert.ok(list.data.people.every(person => person.share === null));
 });
 
 test('Live checklist sync is a scoped, read-only delta including note-only changes without internal fields', async () => {

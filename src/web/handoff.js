@@ -1376,6 +1376,10 @@ function setupHandoff(app, monitor) {
   const bot = require('../bot/instance');
   startDecisionReminders(bot, monitor);
   const WEBAPP_URL = process.env.WEBAPP_URL;
+  let sharing;
+  function getSharing() {
+    return sharing ||= require('./checklist-sharing').createSharing({pool, telegram:bot.telegram, counts:checklistCounts, webappUrl:WEBAPP_URL});
+  }
   let checklistSetup;
   function getChecklistSetup() {
     if (!checklistSetup) checklistSetup = require('./checklist-setup').createChecklistSetupService({ pool, counts: checklistCounts });
@@ -1628,6 +1632,16 @@ function setupHandoff(app, monitor) {
 
   // Запрос недостающих документов: в «Заявки по клиенту» и менеджеру
   app.post('/api/checklist/request', async function (req, res) {
+    if (typeof req.body?.action === 'string' && req.body.action.startsWith('share_')) {
+      try {
+        await ensureTables();
+        return await getSharing().manage(req, res);
+      } catch (error) {
+        if (error.code === 'CHECKLIST_SHARE') return res.status(error.status).json({ ok:false, error:error.message });
+        console.error('checklist sharing:',error.code || 'unavailable');
+        return res.status(500).json({ ok:false, error:'Не удалось подтвердить действие. Обновите список коллег.' });
+      }
+    }
     if (['return_for_rework', 'resolve_rework', 'get_rework'].includes(req.body?.action)) return rework.handle(req, res);
     try {
       await ensureTables(); await ensureDeadlines();
@@ -1672,6 +1686,7 @@ function setupHandoff(app, monitor) {
     try {
       // Reuse the established authenticated checklist address: an additional
       // API path may be intercepted by the hosting provider's browser check.
+      if (req.query.shared !== undefined) return await getSharing().read(req, res);
       if (req.query.sync !== undefined) return await syncChecklist(req, res);
       if (req.query.manage === '1') {
         const changed = await getChecklistClientActions().change(req.query.case_id, req.tgUser.id, req.body || {}, req.workspaceAccess);
@@ -3063,16 +3078,17 @@ function checklistClient() {
   document.getElementById('st').onkeydown = function (event) {
     if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); this.onclick(); }
   };
+  async function saveLatest() {
+    do {
+      if (!await flush()) throw new Error('Сначала сохраните актуальные ответы. Проверьте сообщение внизу чек-листа.');
+    } while (inFlight || JSON.stringify(D) !== lastSaved);
+  }
+  if (typeof initChecklistShare === 'function') initChecklistShare(CASE.id, saveLatest, checklistRequest);
   document.getElementById('printBtn').onclick = async function () {
     // Внутри Telegram печать не работает — открываем версию для печати в браузере (там «Сохранить как PDF»)
     var button = document.getElementById('printBtn');
     if (button.disabled) return;
     button.disabled = true;
-    async function saveLatest() {
-      do {
-        if (!await flush()) throw new Error('Сначала сохраните актуальные ответы. Проверьте сообщение внизу чек-листа.');
-      } while (inFlight || JSON.stringify(D) !== lastSaved);
-    }
     try {
       failCount = 0;
       await saveLatest();
@@ -3127,7 +3143,7 @@ function checklistClient() {
       !pendingSave && !inFlight && !checklistConflict && noteConflict === null && !accessDenied &&
       !connectionBlocked && !REM_PENDING && !REM_ATTEMPT && !REM?.some(r => r.savingDeadline) &&
       !document.activeElement?.matches('input,textarea,select,[contenteditable]') &&
-      !document.querySelector('#archive-prompt,.remedit[open],.remx:disabled,.reqbtn:disabled,#rework-message,#printBtn:disabled') &&
+      !document.querySelector('#archive-prompt,.remedit[open],.remx:disabled,.reqbtn:disabled,#rework-message,#printBtn:disabled,#sharePanel[open]') &&
       JSON.stringify(D) === lastSaved;
   }
   async function syncVisible() {
@@ -3191,6 +3207,7 @@ function checklistClient() {
 function checklistPage(c, L, actorId, desktop = false) {
   const archived = c.data?._stage === 'Архив';
   const archiveUI = require('./checklist-setup');
+  const share = archived ? null : require('./checklist-share-ui');
   var css = [
     ':root{--bg:#E8EEF6;--ink:#0E1A2B;--ink2:#5B6B82;--glass:rgba(255,255,255,.56);--glass2:rgba(255,255,255,.72);--edge:rgba(255,255,255,.85);--hair:rgba(14,26,43,.08);--well:rgba(14,26,43,.06);',
     ' --ok:#1FA971;--bad:#E5484D;--na:#8A94A6;--warn:#C27C0E;--accent:#2F6BFF;--o1:#8EC5FF;--o2:#C3B2FF;--o3:#9CEBD3;--shadow:0 10px 30px rgba(30,52,90,.12),0 1px 2px rgba(30,52,90,.06)}',
@@ -3338,7 +3355,7 @@ function checklistPage(c, L, actorId, desktop = false) {
   return '<!DOCTYPE html><html lang="ru"' + (desktop ? ' data-workspace="mac"' : '') + '><head><meta charset="UTF-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">' +
     '<title>Чек-лист — ' + esc(c.org) + '</title>' + (desktop ? '' : '<script async src="https://telegram.org/js/telegram-web-app.js"></script><script>' + require('./auth').clientScript() + '</script>') +
-    '<style>' + css + '</style></head><body>' +
+    '<style>' + css + (share?.css || '') + '</style></head><body>' +
     '<div class="field" aria-hidden="true"><i></i><i></i><i></i></div>' +
     '<header class="top"><div class="kicker">' + esc(L.title) + '</div><h1>' + esc(c.org) + '</h1><div class="facts">' + facts + '</div></header>' +
     (archived ? archiveUI.actionPanel(c, false) : '') + archiveUI.historyPanel(c) +
@@ -3347,10 +3364,11 @@ function checklistPage(c, L, actorId, desktop = false) {
     '<svg viewBox="0 0 40 40"><circle class="trk" cx="20" cy="20" r="15"/><circle id="ring" cx="20" cy="20" r="15"/></svg>' +
     '<span class="pnums"><span id="pnum">0</span><span id="ptot"></span></span><span id="pbad" class="pbad"></span></button>' +
     '<div id="probs" class="glass" hidden></div>' +
-    '<main id="list"></main>' +
-    '<div class="dock glass"><span id="st" class="st" role="status" aria-live="polite" tabindex="0"></span><button id="printBtn" class="pbtn" type="button">Печать</button><button id="connectionBtn" class="pbtn" type="button" hidden>Проверить соединение</button></div>' +
+    '<main id="list"></main>' + (share?.panel || '') +
+    '<div class="dock glass"><span id="st" class="st" role="status" aria-live="polite" tabindex="0"></span>' + (share?.button || '') + '<button id="printBtn" class="pbtn" type="button">Печать</button><button id="connectionBtn" class="pbtn" type="button" hidden>Проверить соединение</button></div>' +
     '<script>var HOLIDAYS=' + json(HOLIDAYS) + ';var WORKING_DAYS=' + json(WORKING_DAYS) + ';var DEFAULT_HOLIDAYS=' + json(DEFAULT_HOLIDAYS) + ';' +
     [isWorkday, addWorkdays, workdaysBetween, decisionDays, mskToday, ruDate].map(function (f) { return f.toString(); }).join('\n') +
+    (share ? '\nconst initChecklistShare=' + share.client.toString() + ';' : '') +
     '\nwindow.__CFG=' + json(cfg) + ';(' + checklistClient.toString() + ')();' +
     (archived ? '(' + archiveUI.clientActions.toString() + ')(' + JSON.stringify(String(actorId)) + ');' : '') +
     '(' + require('./case-rework-ui').toString() + ')(' + JSON.stringify(Number(c.id)) + ',' + JSON.stringify(String(actorId)) + ');</script>' +
