@@ -1376,6 +1376,10 @@ function setupHandoff(app, monitor) {
   const bot = require('../bot/instance');
   startDecisionReminders(bot, monitor);
   const WEBAPP_URL = process.env.WEBAPP_URL;
+  let folderService;
+  function getFolder() {
+    return folderService ||= require('./case-folder').createFolder({pool, telegram:bot.telegram, webappUrl:WEBAPP_URL});
+  }
   let sharing;
   function getSharing() {
     return sharing ||= require('./checklist-sharing').createSharing({pool, telegram:bot.telegram, counts:checklistCounts, webappUrl:WEBAPP_URL});
@@ -1632,6 +1636,17 @@ function setupHandoff(app, monitor) {
 
   // Запрос недостающих документов: в «Заявки по клиенту» и менеджеру
   app.post('/api/checklist/request', async function (req, res) {
+    if (typeof req.body?.action === 'string' && req.body.action.startsWith('folder_')) {
+      try {
+        await ensureTables();
+        return await getFolder().manage(req,res);
+      } catch (error) {
+        if ([400,403,409,413,429,502].includes(error.status))
+          return res.status(error.status).json({ok:false,error:error.message});
+        console.error('case folder:',error.code || 'unavailable');
+        return res.status(500).json({ok:false,error:'Не удалось подтвердить действие. Обновите папку.'});
+      }
+    }
     if (typeof req.body?.action === 'string' && req.body.action.startsWith('share_')) {
       try {
         await ensureTables();
@@ -1686,6 +1701,7 @@ function setupHandoff(app, monitor) {
     try {
       // Reuse the established authenticated checklist address: an additional
       // API path may be intercepted by the hosting provider's browser check.
+      if (req.query.folder !== undefined) return await getFolder().read(req, res);
       if (req.query.shared !== undefined) return await getSharing().read(req, res);
       if (req.query.sync !== undefined) return await syncChecklist(req, res);
       if (req.query.manage === '1') {
@@ -1700,7 +1716,7 @@ function setupHandoff(app, monitor) {
       if (req.workspaceAccess && !await req.workspaceAccess.recheck(res)) return;
       const desktop = req.workspaceCaseId === Number(c.id);
       if (desktop) res.set('X-LRS-Workspace-Case', String(c.id));
-      const html = checklistExists(c.checklist_key) ? checklistPage(c, LISTS[c.checklist_key], req.tgUser.id, desktop) : require('./checklist-setup').setupPage(c, req.tgUser.id, desktop);
+      const html = checklistExists(c.checklist_key) ? checklistPage(c, LISTS[c.checklist_key], req.tgUser.id, desktop, req.staff) : require('./checklist-setup').setupPage(c, req.tgUser.id, desktop);
       res.set('Cache-Control', 'no-store').set('X-LRS-Checklist-View', '1').send(html);
     } catch (error) {
       if (error.status) return res.status(error.status).json({ ok: false, code: error.code, error: error.message });
@@ -3084,6 +3100,7 @@ function checklistClient() {
     } while (inFlight || JSON.stringify(D) !== lastSaved);
   }
   if (typeof initChecklistShare === 'function') initChecklistShare(CASE.id, saveLatest, checklistRequest);
+  if (typeof initCaseFolder === 'function') initCaseFolder(CASE.id, null, saveLatest);
   document.getElementById('printBtn').onclick = async function () {
     // Внутри Telegram печать не работает — открываем версию для печати в браузере (там «Сохранить как PDF»)
     var button = document.getElementById('printBtn');
@@ -3143,7 +3160,7 @@ function checklistClient() {
       !pendingSave && !inFlight && !checklistConflict && noteConflict === null && !accessDenied &&
       !connectionBlocked && !REM_PENDING && !REM_ATTEMPT && !REM?.some(r => r.savingDeadline) &&
       !document.activeElement?.matches('input,textarea,select,[contenteditable]') &&
-      !document.querySelector('#archive-prompt,.remedit[open],.remx:disabled,.reqbtn:disabled,#rework-message,#printBtn:disabled,#sharePanel[open]') &&
+      !document.querySelector('#archive-prompt,.remedit[open],.remx:disabled,.reqbtn:disabled,#rework-message,#printBtn:disabled,#sharePanel[open],#folderPanel[open]') &&
       JSON.stringify(D) === lastSaved;
   }
   async function syncVisible() {
@@ -3204,10 +3221,11 @@ function checklistClient() {
   }
 }
 
-function checklistPage(c, L, actorId, desktop = false) {
+function checklistPage(c, L, actorId, desktop = false, staff) {
   const archived = c.data?._stage === 'Архив';
   const archiveUI = require('./checklist-setup');
   const share = archived ? null : require('./checklist-share-ui');
+  const folder = !archived && require('./case-folder').isOwner(c,staff,actorId) ? require('./case-folder-ui') : null;
   var css = [
     ':root{--bg:#E8EEF6;--ink:#0E1A2B;--ink2:#5B6B82;--glass:rgba(255,255,255,.56);--glass2:rgba(255,255,255,.72);--edge:rgba(255,255,255,.85);--hair:rgba(14,26,43,.08);--well:rgba(14,26,43,.06);',
     ' --ok:#1FA971;--bad:#E5484D;--na:#8A94A6;--warn:#C27C0E;--accent:#2F6BFF;--o1:#8EC5FF;--o2:#C3B2FF;--o3:#9CEBD3;--shadow:0 10px 30px rgba(30,52,90,.12),0 1px 2px rgba(30,52,90,.06)}',
@@ -3355,19 +3373,21 @@ function checklistPage(c, L, actorId, desktop = false) {
   return '<!DOCTYPE html><html lang="ru"' + (desktop ? ' data-workspace="mac"' : '') + '><head><meta charset="UTF-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">' +
     '<title>Чек-лист — ' + esc(c.org) + '</title>' + (desktop ? '' : '<script async src="https://telegram.org/js/telegram-web-app.js"></script><script>' + require('./auth').clientScript() + '</script>') +
-    '<style>' + css + (share?.css || '') + '</style></head><body>' +
+    '<style>' + css + (share?.css || '') + (folder?.css || '') + '</style></head><body>' +
     '<div class="field" aria-hidden="true"><i></i><i></i><i></i></div>' +
     '<header class="top"><div class="kicker">' + esc(L.title) + '</div><h1>' + esc(c.org) + '</h1><div class="facts">' + facts + '</div></header>' +
+    (folder?.button || '') +
     (archived ? archiveUI.actionPanel(c, false) : '') + archiveUI.historyPanel(c) +
     '<section id="rework-panel" class="glass" aria-labelledby="rework-title" hidden><h2 id="rework-title">Доработка заявки</h2><div id="rework-state" role="status" aria-live="polite"></div><div id="rework-content"></div></section>' +
     '<button id="capsule" class="glass" type="button" aria-label="Прогресс чек-листа">' +
     '<svg viewBox="0 0 40 40"><circle class="trk" cx="20" cy="20" r="15"/><circle id="ring" cx="20" cy="20" r="15"/></svg>' +
     '<span class="pnums"><span id="pnum">0</span><span id="ptot"></span></span><span id="pbad" class="pbad"></span></button>' +
     '<div id="probs" class="glass" hidden></div>' +
-    '<main id="list"></main>' + (share?.panel || '') +
+    '<main id="list"></main>' + (share?.panel || '') + (folder?.panel || '') +
     '<div class="dock glass"><span id="st" class="st" role="status" aria-live="polite" tabindex="0"></span>' + (share?.button || '') + '<button id="printBtn" class="pbtn" type="button">Печать</button><button id="connectionBtn" class="pbtn" type="button" hidden>Проверить соединение</button></div>' +
     '<script>var HOLIDAYS=' + json(HOLIDAYS) + ';var WORKING_DAYS=' + json(WORKING_DAYS) + ';var DEFAULT_HOLIDAYS=' + json(DEFAULT_HOLIDAYS) + ';' +
     [isWorkday, addWorkdays, workdaysBetween, decisionDays, mskToday, ruDate].map(function (f) { return f.toString(); }).join('\n') +
+    (folder ? '\nconst initCaseFolder=' + folder.client.toString() + ';' : '') +
     (share ? '\nconst initChecklistShare=' + share.client.toString() + ';' : '') +
     '\nwindow.__CFG=' + json(cfg) + ';(' + checklistClient.toString() + ')();' +
     (archived ? '(' + archiveUI.clientActions.toString() + ')(' + JSON.stringify(String(actorId)) + ');' : '') +

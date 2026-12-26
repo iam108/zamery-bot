@@ -249,3 +249,78 @@ test('Revocation between authorization and the rework transaction does not send 
   assert.equal(service.messages.length, count);
   assert.equal(service.egrnRequests.length, 0);
 });
+
+function macFolderParts(caseId, bytes) {
+  const data = bytes.toString('base64'), size = 2800000, parts = Math.ceil(data.length / size);
+  const fields = { action:'folder_upload', case_id:caseId, slot:'other', name:'Договор.pdf',
+    path:'Клиент/Аренда', mime:'application/pdf', uploadId:randomUUID(), parts };
+  assert.ok(Buffer.byteLength(JSON.stringify({ ...fields, base64:data })) > 4 * 1024 * 1024);
+  return Array.from({length:parts},(_,index) => {
+    const body = { ...fields, index, base64:data.slice(index * size, (index + 1) * size) };
+    assert.ok(Buffer.byteLength(JSON.stringify(body)) < 4 * 1024 * 1024);
+    return body;
+  });
+}
+
+test('Mac folder assembles a large document once for the assigned lawyer without exposing bytes or editing answers', async () => {
+  const id = await seed(3002), token = await session(3002), initial = await row(id), count = service.messages.length;
+  const bytes = Buffer.concat([Buffer.from('%PDF-1.6\n'),randomBytes(4200000)]);
+  const [first, middle, last] = macFolderParts(id, bytes);
+  const post = body => call(token, id, request, body);
+  const list = () => post({ case_id:id, action:'folder_list' });
+  assert.equal((await list()).data.mode,'owner');
+  assert.deepEqual((await post(first)).data,{ ok:true,partial:true });
+  assert.equal((await post(last)).status,409);
+  assert.equal((await post({ ...middle, path:'Чужая папка' })).status,409);
+  assert.deepEqual((await post(middle)).data,{ ok:true,partial:true });
+  assert.deepEqual((await list()).data.files,[]);
+  const result = await post(last);
+  assert.equal(result.status,200,result.text);
+  assert.equal(result.data.duplicate,false);
+  assert.equal((await post(last)).status,409);
+  const folder = await list();
+  assert.equal(folder.data.files.length,1);
+  assert.doesNotMatch(folder.text,/base64|content|sha256|private-note/);
+  const file = folder.data.files[0];
+  assert.equal(file.id,result.data.id);
+  assert.equal(file.bytes,bytes.length);
+  assert.equal(file.path,first.path);
+  assert.equal(file.state,'accepted');
+  const stored = await service.pool.query('SELECT content FROM case_folder_files WHERE case_id=$1 AND id=$2',[id,file.id]);
+  assert.ok(bytes.equals(stored.rows[0].content));
+  assert.deepEqual(await row(id),initial);
+  assert.equal(service.messages.length,count);
+});
+
+test('Mac folder refuses foreign roles, mismatched cases, Telegram-only actions and continuation after session revocation', async () => {
+  const token = await session(), id = await seed(), other = await seed(), count = service.messages.length;
+  const [first, last] = macFolderParts(id,Buffer.concat([Buffer.from('%PDF-1.6\n'),Buffer.alloc(3200000,65)]));
+  const list = { case_id:id,action:'folder_list' };
+  const upload = { case_id:id, action:'folder_upload', slot:'other', name:'Договор.txt',
+    path:'', mime:'text/plain', base64:Buffer.from('Synthetic').toString('base64') };
+  for (const [actor, target, body, expected] of [
+    [await session(3002),id,list,404], [await session(2001),id,upload,403],
+    [token,other,upload,400], [token,id,{...list,token:randomUUID()},403],
+    [token,id,{...list,action:'folder_ordered'},400]
+  ]) assert.equal((await call(actor,target,request,body)).status,expected);
+  assert.equal((await call(token,id,request,first)).data.partial,true);
+  assert.equal((await call(token,other,request,{...last,case_id:other})).status,409);
+  // Revoke between the bridge's check and the folder transaction for the final part.
+  const connect = service.pool.connect;
+  let revoked = false;
+  service.pool.connect = async () => {
+    if (!revoked) {
+      revoked = true;
+      await service.pool.query('UPDATE workspace_sessions SET revoked_at=NOW() WHERE token_digest=$1',[digest(token)]);
+    }
+    return connect();
+  };
+  try { assert.equal((await call(token,id,request,last)).status,403); }
+  finally { service.pool.connect = connect; }
+  assert.equal(revoked,true);
+  assert.equal((await call(token,id,request,last)).status,401);
+  const fresh = await session();
+  assert.equal((await call(fresh,id,request,last)).status,409);
+  assert.deepEqual((await call(fresh,id,request,list)).data.files,[]);
+  assert.equal(service.messages.length,count);
+});

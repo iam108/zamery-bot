@@ -16,7 +16,8 @@ function client(caseId) {
       });
       const params = new URLSearchParams(location.search);
       const share = params.has('shared') ? '&shared=' + encodeURIComponent(params.get('shared')) : '';
-      const request = fetch('/checklist/view?case_id=' + encodeURIComponent(caseId) + share, {
+      const folder = params.has('folder') ? '&folder=' + encodeURIComponent(params.get('folder')) : '';
+      const request = fetch('/checklist/view?case_id=' + encodeURIComponent(caseId) + share + folder, {
         method: 'POST', cache: 'no-store', ...(controller ? { signal: controller.signal } : {})
       }).then(async response => ({ response, body: await response.text() }));
       const { response, body } = await Promise.race([request, deadline]);

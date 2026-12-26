@@ -38,7 +38,8 @@ function target(route, req, caseId) {
   const done = route === 'POST /api/checklist/reminders/done';
   if (!done && id(body.case_id) !== caseId) return null;
   if (route === 'POST /api/checklist/request' && body.action != null &&
-      !['get_rework', 'return_for_rework', ...require('./checklist-sharing').actions].includes(body.action)) return null;
+      !['get_rework', 'return_for_rework', ...require('./checklist-sharing').actions,
+        ...require('./case-folder').ownerActions].includes(body.action)) return null;
   if (done || route === 'POST /api/checklist/reminders' && body.action === 'deadline') {
     const reminderId = id(body.id);
     return reminderId ? { reminderId } : null;
