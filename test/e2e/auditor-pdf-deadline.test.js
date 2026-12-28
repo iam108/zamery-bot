@@ -49,6 +49,17 @@ test('a stalled PDF worker releases source upload, preserves the selected origin
     await choose();
     await dialog.getByText('Страница 4 из 6', { exact: true }).waitFor();
     await until(() => use.isEnabled(), 'Saved sheet reopened');
+    // A native close event is queued. Reopen before the browser dispatches it.
+    await dialog.evaluate(async sheet => {
+      const open = sheet.parentElement.querySelector('.ape-top button');
+      const closed = new Promise(resolve => sheet.addEventListener('close', resolve, { once: true }));
+      sheet.close();
+      open.click();
+      await closed;
+    });
+    await until(() => use.isEnabled(), 'Saved sheet reopened before the previous close event');
+    await dialog.getByText('Страница 4 из 6', { exact: true }).waitFor();
+    assert.equal((await service.draft(58)).data.plan.evidence_id, draft.data.plan.evidence_id);
     await dialog.locator('input[type=file]').setInputFiles({ name: 'Synthetic malformed PDF.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.7\nNot a PDF document') });
     // The page-wide save status can change when an earlier autosave completes.
     // The chooser shows the error for this specific file until the next selection.

@@ -439,7 +439,9 @@
     function availableEvidence() { return (options.evidence || []).filter(e => eligible(e, kind) || String(e.id) === String(state.evidence_id)); }
     async function openChooser() {
       if (state.pending) { notice('Сначала замкните контур или отмените его точки.', true); return; }
-      chooserIntent++;
+      // A native close event may still be queued when the same dialog reopens.
+      // Dispose of the old selection here so that event cannot abort the new one.
+      resetChooser();
       sourceSelect.replaceChildren(new Option('Выберите файл', '')); availableEvidence().forEach(e => sourceSelect.append(new Option(e.name || 'Документ', e.id))); sourceSelect.value = state.evidence_id || '';
       chooser.showModal(); if (state.evidence_id) await loadCandidate(state.evidence_id, state.page);
     }
@@ -505,7 +507,13 @@
       if (!chooser.open || token !== chooserIntent) return;
       sourceSelect.value = evidence.id; await loadCandidate(evidence.id, 1);
     } catch (e) { if (alive && chooser.open && token === chooserIntent) chooserStatus.textContent = e.message || 'Файл не загружен.'; } finally { if (uploadController === uploading) { uploadController = null; upload.disabled = false; uploadInput.value = ''; } } });
-    on(chooser, 'close', () => { chooserIntent++; chooserToken++; uploadController?.abort(); uploadController = null; upload.disabled = false; uploadInput.value = ''; candidateLoad?.abort(); renderTask?.cancel(); renderTask = null; releasePdf(candidate); candidate = null; });
+    function resetChooser() {
+      chooserIntent++; chooserToken++;
+      uploadController?.abort(); uploadController = null; upload.disabled = false; uploadInput.value = '';
+      candidateLoad?.abort(); candidateLoad = null; renderTask?.cancel(); renderTask = null;
+      releasePdf(candidate); candidate = null;
+    }
+    on(chooser, 'close', () => { if (!chooser.open) resetChooser(); });
     on(toolSelect, 'change', () => setTool(toolSelect.value));
     function eventPoint(e) { const rect = canvas.getBoundingClientRect(); return point({ x: (e.clientX - rect.left) / rect.width, y: (e.clientY - rect.top) / rect.height }); }
     on(canvas, 'pointerdown', e => {
