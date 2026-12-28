@@ -551,3 +551,44 @@ test('Mac uses the existing authenticated checklist transport to share a saved n
   await mac.getByText(/Доступ отозван/).waitFor();
   assert.equal((await service.pool.query('SELECT recipient FROM checklist_shares WHERE case_id=$1',[id])).rows.length,0);
 });
+
+test('a deadline draft survives unrelated reminder list updates but never adopts a new baseline', {timeout:30000}, async t => {
+  const id = await seed(), token = await pair();
+  await service.pool.query("INSERT INTO case_reminders(case_id,text,remind_on,deadline,created_by) VALUES($1,'First','2090-02-01','2090-02-02',$2)", [id, LAWYER]);
+  const page = await desktop(t,id,token);
+  const row = page.locator('.remrow').first();
+  const toggle = row.getByText('Изменить срок', { exact:true });
+  const field = row.getByLabel('Выполнить до', { exact:true });
+  await toggle.click();
+  await field.fill('2090-02-20');
+  await toggle.click();
+  await service.pool.query("INSERT INTO case_reminders(case_id,text,remind_on,created_by) VALUES($1,'Second','2090-03-01',$2)", [id,LAWYER]);
+  assert.equal((await sync(page)).remindersChanged,true);
+  await page.locator('.remrow').nth(1).getByText('Second').waitFor();
+  assert.equal(await field.inputValue(),'2090-02-20');
+  await service.pool.query("UPDATE case_reminders SET deadline='2090-02-09' WHERE case_id=$1 AND text='First'", [id]);
+  assert.equal((await sync(page)).remindersChanged,true);
+  await row.getByText('Выполнить до 09.02.2090',{exact:true}).waitFor();
+  assert.equal(await field.inputValue(),'2090-02-09');
+});
+
+test('a deadline draft survives an unconfirmed save when the stored deadline is unchanged', {timeout:30000}, async t => {
+  const id = await seed(), token = await pair();
+  await service.pool.query("INSERT INTO case_reminders(case_id,text,remind_on,deadline,created_by) VALUES($1,'First','2090-02-01','2090-02-02',$2)", [id, LAWYER]);
+  const page = await desktop(t,id,token);
+  const row = page.locator('.remrow');
+  const field = row.getByLabel('Выполнить до', { exact:true });
+  await row.getByText('Изменить срок', { exact:true }).click();
+  await field.fill('2090-02-20');
+  await page.route(service.origin+'/api/checklist/reminders',route=>route.fulfill({status:503,json:{ok:false}}),{times:1});
+  const [response] = await Promise.all([
+    page.waitForResponse(service.origin+'/api/checklist/reminders?case_id='+id),
+    button(row,'Сохранить срок').click()
+  ]);
+  await response.finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+  assert.equal(await field.inputValue(),'2090-02-20');
+  assert.equal(await field.isVisible(),true);
+  await button(row,'Сохранить срок').click();
+  await row.getByText('Выполнить до 20.02.2090', { exact:true }).waitFor();
+});

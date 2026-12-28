@@ -26,7 +26,7 @@ async function fixture(t) {
   };
   const chat = { id: GROUP, type: 'supergroup' }, from = { id: 333, first_name: 'Synthetic' };
   const sends = [], replies = [], errors = [], otherChats = [], confirmations = [], receipts = [];
-  let orders = 0, reads = 0, poll, message, action, retryHandler, offer, seq = 100, copyFailure;
+  let orders = 0, reads = 0, poll, message, action, cancel, retryHandler, offer, seq = 100, copyFailure;
   const telegram = {
     async sendDocument(target, file, options) {
       sends.push({ chat: String(target), pdf: typeof file === 'string' ? file : file.source,
@@ -75,7 +75,10 @@ async function fixture(t) {
       telegram, hears() {},
       command(name, handler) { if (name === 'egrn_retry') retryHandler = handler; },
       on(event, handler) { if (event === 'message') message = handler; },
-      action(pattern, handler) { if (pattern.test('eg:1:kv')) action = { pattern, handler }; },
+      action(pattern, handler) {
+        if (pattern.test('eg:1:kv')) action = { pattern, handler };
+        if (pattern.test('egx:1')) cancel = { pattern, handler };
+      },
     });
     await api.ensureTables();
     return api;
@@ -102,11 +105,15 @@ async function fixture(t) {
   assert.equal(Number(pending.src_msg_id), sourceId);
   assert.equal(Number(pending.chat_id), GROUP);
   assert.equal(offer.reply_to_message.message_id, sourceId);
-  async function click(id) {
+  async function click(id, onCheck, button = action, payload = data) {
     const offset = replies.length;
-    await action.handler({
-      from, chat, telegram, match: action.pattern.exec(data), callbackQuery: { id, from, data, message: offer },
-      async answerCbQuery(text) { replies.push(text); }, async editMessageReplyMarkup() {},
+    await button.handler({
+      from, chat, telegram, match: button.pattern.exec(payload), callbackQuery: { id, from, data: payload, message: offer },
+      async answerCbQuery(text) {
+        replies.push(text);
+        if (onCheck && text.startsWith('Проверяю')) await onCheck();
+      },
+      async editMessageReplyMarkup() {},
       async reply(text, options) { replies.push(text); if (options) confirmations.push(options); },
     });
     return replies.slice(offset).join('\n');
@@ -135,6 +142,9 @@ async function fixture(t) {
   }
   const copy = { chat: String(GROUP), source: String(GROUP), id: original.file_msgs[0].id, reply: sourceId };
   return { sends, replies, errors, click, copy, retry, sourceId, confirmations, receipts, checkOriginal, restart: start, poll: () => poll(),
+    paid: () => orders,
+    force: (id, onCheck) => click(id, onCheck, action, confirmations[0].reply_markup.inline_keyboard[0][0].callback_data),
+    cancel: () => click('1234567890123456794', null, cancel, 'egx:' + pending.id),
     occupy: () => db.query("UPDATE egrn_orders SET processing_token=gen_random_uuid(),processing_until=NOW()+INTERVAL '1 minute' WHERE id=$1", [original.id]),
     expireOriginal: () => db.query("UPDATE egrn_orders SET created_at=NOW()-INTERVAL '31 days' WHERE id=$1", [original.id]),
     failNextCopy(error) { copyFailure = error; } };
@@ -234,4 +244,49 @@ test('a button used for a free copy cannot silently place a paid order when the 
   assert.doesNotMatch(result, success);
   assert.match(result, /истёк|устарела|истек/i);
   assert.deepEqual(h.sends, [h.copy]);
+});
+
+test('a delayed click cannot charge after a second click served a free copy and the original expired', { timeout: 30000 }, async t => {
+  const h = await fixture(t);
+  let second;
+  const first = await h.click('1234567890123456792', async () => {
+    second = await h.click('1234567890123456793');
+    await h.expireOriginal();
+  });
+  assert.match(second, success);
+  assert.equal(h.paid(), 1, 'only the original order may be charged');
+  assert.match(first, /истёк|устарела|истек/i);
+  assert.deepEqual(h.sends, [h.copy]);
+  await h.checkOriginal();
+});
+
+test('a delayed click cannot charge after the offer was cancelled in Telegram', { timeout: 30000 }, async t => {
+  const h = await fixture(t);
+  await h.expireOriginal();
+  const result = await h.click('1234567890123456795', h.cancel);
+  assert.match(result, /Не заказываем/);
+  assert.equal(h.paid(), 1, 'a cancelled offer must not create a new paid order');
+  assert.match(result, /истёк|устарела|истек/i);
+  assert.deepEqual(h.sends, []);
+  await h.checkOriginal();
+});
+
+test('a delayed click on the explicitly paid button respects cancellation of the original offer', { timeout: 30000 }, async t => {
+  const h = await fixture(t);
+  assert.match(await h.click('1234567890123456796'), success);
+  const result = await h.force('1234567890123456797', h.cancel);
+  assert.match(result, /Не заказываем/);
+  assert.equal(h.paid(), 1, 'a cancelled offer must not create a new paid order');
+  assert.match(result, /истёк|устарела|истек/i);
+  await h.checkOriginal();
+});
+
+test('the explicitly paid button on a live offer still places only one new order after restart', { timeout: 30000 }, async t => {
+  const h = await fixture(t);
+  assert.match(await h.click('1234567890123456796'), success);
+  assert.match(await h.force('1234567890123456797'), /заказана/);
+  assert.equal(h.paid(), 2);
+  await h.restart();
+  await h.force('1234567890123456798');
+  assert.equal(h.paid(), 2);
 });

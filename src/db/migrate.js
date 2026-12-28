@@ -147,6 +147,11 @@ async function migrate() {
       END $$;
     `);
 
+    // Install revocation triggers for existing invitations before serving
+    // traffic. On a fresh database the first grant sets up the table itself.
+    const shares = await client.query("SELECT to_regclass('checklist_shares') IS NOT NULL AS present", []);
+    if (shares.rows[0].present) await client.query(require('../web/checklist-sharing').DDL);
+
     await client.query('COMMIT');
     console.log('✅ Миграции выполнены успешно');
   } catch (err) {

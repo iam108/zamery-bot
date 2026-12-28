@@ -21,7 +21,28 @@ const ddl = `CREATE TABLE IF NOT EXISTS checklist_shares (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   sending_at TIMESTAMPTZ, notified_at TIMESTAMPTZ,
   PRIMARY KEY(case_id,recipient)
-) `;
+);
+
+-- A permission or assignment can change twice between two reader refreshes.
+-- Discard the affected invitations at the transition, even if nobody is online.
+CREATE OR REPLACE FUNCTION revoke_checklist_shares() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_TABLE_NAME = 'cases' THEN
+    DELETE FROM checklist_shares WHERE case_id=OLD.id;
+  ELSE
+    DELETE FROM checklist_shares WHERE recipient=OLD.tg_id OR sender=OLD.tg_id;
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER checklist_share_case_change AFTER UPDATE OF lawyer_tg_id,checklist_key,data ON cases
+  FOR EACH ROW WHEN (OLD.lawyer_tg_id IS DISTINCT FROM NEW.lawyer_tg_id OR
+    OLD.checklist_key IS DISTINCT FROM NEW.checklist_key OR
+    (NEW.data->>'_stage'='Архив' AND OLD.data->>'_stage' IS DISTINCT FROM 'Архив'))
+  EXECUTE FUNCTION revoke_checklist_shares();
+CREATE OR REPLACE TRIGGER checklist_share_staff_change AFTER UPDATE OF approved,role ON staff
+  FOR EACH ROW WHEN (OLD.approved IS DISTINCT FROM NEW.approved OR OLD.role IS DISTINCT FROM NEW.role)
+  EXECUTE FUNCTION revoke_checklist_shares();
+`;
 
 const active = `c.lawyer_tg_id IS NOT DISTINCT FROM g.owner_id AND c.checklist_key=g.checklist_key
   AND COALESCE(c.data->>'_stage','') <> 'Архив' AND v.role=g.recipient_role AND v.approved IS TRUE
@@ -164,4 +185,4 @@ function createSharing({ pool, telegram, counts, webappUrl }) {
   return { manage, read };
 }
 
-module.exports = { createSharing, actions, uuid };
+module.exports = { createSharing, actions, uuid, DDL:ddl };

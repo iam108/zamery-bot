@@ -292,3 +292,29 @@ test('current staff approval and role are checked again when opening an existing
     await service.pool.query("UPDATE staff SET approved=true,role='lawyer' WHERE tg_id=$1", [READER]);
   }
 });
+
+for (const [reason, change, restore] of [
+  ['lawyer reassignment', 'UPDATE cases SET lawyer_tg_id=3003 WHERE id=$1', 'UPDATE cases SET lawyer_tg_id=3001 WHERE id=$1'],
+  ['template change', "UPDATE cases SET checklist_key='TAB' WHERE id=$1", "UPDATE cases SET checklist_key='MSK_OBSH' WHERE id=$1"],
+  ['archive without history', `UPDATE cases SET data=jsonb_set(data,'{_stage}','"Архив"') WHERE id=$1`,
+    `UPDATE cases SET data=jsonb_set(data,'{_stage}','"Сбор документов"') WHERE id=$1`],
+  ['reader approval withdrawal', 'UPDATE staff SET approved=false WHERE tg_id=3002', 'UPDATE staff SET approved=true WHERE tg_id=3002'],
+  ['reader role change', "UPDATE staff SET role='auditor' WHERE tg_id=3002", "UPDATE staff SET role='lawyer' WHERE tg_id=3002"],
+  ['sender approval withdrawal', 'UPDATE staff SET approved=false WHERE tg_id=2001', 'UPDATE staff SET approved=true WHERE tg_id=2001']
+]) {
+  test('reversing ' + reason + ' cannot revive an old checklist invitation', async () => {
+    const id = await seed(), otherCase = await seed();
+    const { share } = success(await grant(id, READER, MANAGER));
+    const unaffected = success(await grant(otherCase, AUDITOR));
+    const { version } = success(await view(id, share, READER, { refresh:true }));
+    // Both updates may happen while the viewer is offline. No interim read is required.
+    for (const sql of [change,restore]) await service.pool.query(sql, sql.includes('$1') ? [id] : []);
+    await service.pool.query("UPDATE cases SET data=jsonb_set(data,'{_comment}',to_jsonb($2::text)) WHERE id=$1",
+      [id,'Новая запись после восстановления']);
+    denied(await view(id, share, READER, { refresh:true,version }));
+    denied(await view(id, share));
+    assert.equal((await recipientStatus(id)).share, null);
+    assert.equal((await view(otherCase, unaffected.share, AUDITOR)).status, 200);
+    assert.notEqual(success(await grant(id)).share, share);
+  });
+}

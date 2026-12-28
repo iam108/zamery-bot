@@ -2268,12 +2268,18 @@ function checklistClient() {
       .then(function (j) {
         if (!current()) return;
         if (!j || !j.ok || !Array.isArray(j.items)) throw new Error('reminders');
+        // Keep a pending edit only while its original compare-and-swap
+        // baseline and the employee's editing permission are unchanged.
+        var previous = new Map((REM || []).map(item => [item.id, item]));
+        for (const item of j.items) {
+          const old = previous.get(item.id);
+          if (item.canEditDeadline && old && old.date === item.date && old.deadline === item.deadline && deadlineDrafts.has(old))
+            deadlineDrafts.set(item, deadlineDrafts.get(old));
+        }
         REM_ERROR = false; REM = j.items; DECISION_DELIVERY = j.decisionDeliveryStatus || null; render();
       }).catch(function () { if (current() && !REM_ERROR) { REM_ERROR = true; render(); } });
   }
 
-  // Keep unsaved input across local redraws only. A server reload replaces
-  // the row, so a draft cannot silently adopt a different expected deadline.
   var deadlineDrafts = new WeakMap();
   function deadlineEditor(r) {
     if (r.savingDeadline) return el('div', 'meta', 'Сохраняю срок…');

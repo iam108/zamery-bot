@@ -23,6 +23,7 @@ test('migration and session persistence, expiry, touch and logout in PostgreSQL'
       if (name === '../bot/manual-order-attachments') return { DDL: require('../src/bot/manual-order-attachments').DDL };
       if (name === '../bot/egrn-budget') return { DDL: require('../src/bot/egrn-budget').DDL };
       if (name === '../web/order-materials') return { DDL: require('../src/web/order-materials').DDL };
+      if (name === '../web/checklist-sharing') return require('../src/web/checklist-sharing');
       if (name === '../web/workspace') return { SESSION_DDL: require('../src/web/workspace').SESSION_DDL };
       throw new Error('Unexpected require: ' + name);
     } };
@@ -61,6 +62,17 @@ test('migration and session persistence, expiry, touch and logout in PostgreSQL'
       assert.equal((await db.query('SELECT last_message_at FROM reports WHERE id=1')).rows[0].last_message_at, null);
       await db.exec("INSERT INTO egrn_orders(id,request_key) VALUES(2,'same-intent')");
       await assert.rejects(db.exec("INSERT INTO egrn_orders(id,request_key) VALUES(3,'same-intent')"), error => error.code === '23505');
+      // Existing links must be protected before anyone opens the sharing UI.
+      await db.exec(`ALTER TABLE cases ADD COLUMN lawyer_tg_id BIGINT, ADD COLUMN checklist_key TEXT;
+        CREATE TABLE staff(tg_id BIGINT PRIMARY KEY, approved BOOLEAN, role TEXT);
+        INSERT INTO staff VALUES (11,true,'lawyer'),(12,true,'lawyer');
+        CREATE TABLE checklist_shares(case_id INT, sender BIGINT, recipient BIGINT);
+        INSERT INTO checklist_shares VALUES (1,11,12);`);
+      await context.module.exports();
+      await context.module.exports();
+      assert.equal((await db.query('SELECT * FROM checklist_shares')).rows.length, 1);
+      await db.exec("UPDATE staff SET approved=false WHERE tg_id=12; UPDATE staff SET approved=true WHERE tg_id=12");
+      assert.equal((await db.query('SELECT * FROM checklist_shares')).rows.length, 0);
       const expires = new Date(Date.now() + 86400000);
       await call(first, 'set', 'restart-check', { auth: true, cookie: { expires } });
       await first.close();

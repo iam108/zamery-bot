@@ -233,3 +233,58 @@ test('A selected snapshot shares only the approved file version despite later ed
   assert.deepEqual(after.files.map(f => f.id), [allowed.id]);
   assert.equal(after.files[0].version, 1);
 });
+
+test('A folder uploaded via the picker and then dropped keeps one document and its relative path', async t => {
+  const {owner,own}=await openFolder(t);
+  const local=await mkdtemp(join(tmpdir(),'lrs-folder-'));
+  t.after(()=>rm(local,{recursive:true,force:true}));
+  await mkdir(join(local,'Право'));
+  const document=join(local,'Право','Аренда.txt');
+  await writeFile(document,'Первая версия');
+  await own.locator('#folderDirectory').setInputFiles(local);
+  const original=await confirmed(owner,'folder_upload',()=>own.locator('#folderUpload').click());
+  const session=await owner.context().newCDPSession(owner);
+  const zone=own.locator('.cf-drop');
+  async function dropDirectory() {
+    const rect=await zone.boundingBox();
+    const x=rect.x+8,y=rect.y+8;
+    const data={items:[], files:[local], dragOperationsMask:1};
+    for (const type of ['dragEnter','dragOver','drop'])
+      await session.send('Input.dispatchDragEvent',{type,x,y,data});
+    return confirmed(owner,'folder_upload',()=>own.locator('#folderUpload').click());
+  }
+  const repeat=await dropDirectory();
+  const {files}=await refresh(owner);
+  assert.deepEqual(files.map(f=>[f.path,f.name]),[['Право','Аренда.txt']]);
+  assert.equal(repeat.id,original.id);
+  assert.equal(repeat.duplicate,true);
+  await writeFile(document,'Вторая версия');
+  await dropDirectory();
+  assert.deepEqual((await refresh(owner)).files.map(f=>[f.path,f.version,f.state]),
+    [['Право',2,'accepted'],['Право',1,'superseded']]);
+});
+
+test('Refreshing a case folder during a slow drop keeps the file pending only in the original panel', async t => {
+  const {owner,own}=await openFolder(t);
+  async function beginDrop() {
+    await own.locator('.cf-drop').evaluate(zone => {
+      const entry={isFile:true,file(done) {
+        window.completeDrop=()=>done(new File(['Тест'],'Новый.txt',{type:'text/plain'}));
+      }};
+      zone.ondrop({preventDefault(){},dataTransfer:{items:[{webkitGetAsEntry:()=>entry}]}});
+    });
+  }
+  await beginDrop();
+  await refresh(owner);
+  await owner.evaluate(()=>window.completeDrop());
+  assert.equal(await own.locator('#folderUpload').count(),1);
+  assert.equal(await own.getByText('Новый.txt').count(),1);
+  await own.locator('#folderClear').click();
+  await beginDrop();
+  await own.locator('#folderClose').click();
+  await own.waitFor({state:'hidden'});
+  const data=await confirmed(owner,'folder_list',()=>owner.locator('#folderBtn').click());
+  await owner.evaluate(()=>window.completeDrop());
+  assert.equal(await own.locator('#folderUpload').count(),0);
+  assert.deepEqual(data.files,[]);
+});

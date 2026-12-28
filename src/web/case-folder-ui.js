@@ -352,28 +352,33 @@ function client(caseId, token, beforeOpen) {
   }
   async function drop(e) {
     e.preventDefault();
-    const slot = current, generation = sequence;
+    // Refreshes can finish before the OS enumerates a directory. Only the
+    // current selection can receive its files, never a reopened panel.
+    const slot = current, selectionQueue = queue;
     const entries = Array.from(e.dataTransfer.items || [],i=>i.webkitGetAsEntry?.()).filter(Boolean);
     const items = [];
-    async function walk(entry,path) {
+    async function walk(entry,path,skipRoot=false) {
       if (items.length>=1000 || path.split('/').length>16) throw Error('Выберите меньшую папку.');
       if (entry.isFile) {
         const file = await new Promise((ok,fail)=>entry.file(ok,fail));
         items.push({file,path});
       } else if (entry.isDirectory && !entry.name.startsWith('.')) {
+        // Match webkitdirectory for a single dropped folder. For several
+        // roots retain their names so equal filenames stay separate.
+        const dir = skipRoot ? path : [path,entry.name].filter(Boolean).join('/');
         const reader = entry.createReader();
         while (true) {
           const batch = await new Promise((ok,fail)=>reader.readEntries(ok,fail));
           if (!batch.length) break;
-          for (const child of batch) await walk(child,[path,entry.name].filter(Boolean).join('/'));
+          for (const child of batch) await walk(child,dir);
         }
       }
     }
     try {
-      if (entries.length) for (const entry of entries) await walk(entry,'');
+      if (entries.length) for (const entry of entries) await walk(entry,'',entries.length===1);
       else for (const file of e.dataTransfer.files) items.push({file,path:''});
-      if (generation===sequence) choose(items,slot);
-    } catch { message('Не удалось прочитать папку. Выберите файлы по отдельности.',true); }
+      if (selectionQueue===queue) choose(items,slot);
+    } catch { if (selectionQueue===queue && slot===current) message('Не удалось прочитать папку. Выберите файлы по отдельности.',true); }
   }
   async function uploadFile(item) {
     const base64 = await new Promise((ok,fail) => {
