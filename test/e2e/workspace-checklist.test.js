@@ -125,7 +125,18 @@ test('Already open Telegram and Mac forms sync answers, stages and note-only edi
     await page.evaluate(() => { window.originalDocument = true; });
   }
   await tg.locator('#g-passport .gh').click();
-  await tg.evaluate(() => window.scrollTo(0,320));
+  await tg.evaluate(() => {
+    window.scrollTo(0,320);
+    // Capture the position immediately after sync, before a later animation
+    // frame could mask the jump caused by inserting the stage history.
+    const history = document.getElementById('case-history');
+    const observer = new MutationObserver(() => {
+      if (history.hidden) return;
+      window.scrollAfterSync = window.scrollY;
+      observer.disconnect();
+    });
+    observer.observe(history, { attributes:true, attributeFilter:['hidden'] });
+  });
   await button(mac.locator('#g-passport'),'Собственность').click();
   await button(mac.locator('#g-stage'),'Подано').click();
   await mac.locator('#lawyer-note').fill('Из приложения');
@@ -139,6 +150,7 @@ test('Already open Telegram and Mac forms sync answers, stages and note-only edi
   assert.equal(await tg.locator('#g-stage .sg.on').textContent(),'Подано');
   assert.equal(await tg.locator('#case-history li').count(),1);
   assert.equal(await tg.locator('#g-passport.closed').count(),1);
+  assert.equal(await tg.evaluate(() => window.scrollAfterSync),320);
   assert.equal(await tg.evaluate(() => window.scrollY),320);
   await tg.locator('#lawyer-note').fill('Из Telegram');
   await tg.locator('#st').click();

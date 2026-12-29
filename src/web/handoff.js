@@ -2396,8 +2396,7 @@ function checklistClient() {
   }
 
   // ── Отрисовка ─────────────────────────────────────────
-  function render() {
-    var y = window.scrollY;
+  function render(y = window.scrollY) {
     root.innerHTML = '';
 
     // ⏰ Напоминания — в 9:00 по Москве в личку
@@ -3210,10 +3209,12 @@ function checklistClient() {
       CASE.archived = D._stage === 'Архив';
       lastSaved = JSON.stringify(D);
       if (Array.isArray(update.events)) update.events.forEach(appendStage);
-      render();
+      // Showing the history above the list can already shift the browser's
+      // scroll anchor. Restore the pre-update position in this same render.
+      render(y);
       if (CASE.archived) setSt('ok', 'Архив · только чтение');
       // Mac navigation reapplies the active section in a MutationObserver.
-      requestAnimationFrame(function () { if (generation === editGeneration) window.scrollTo(0, y); });
+      if (CFG.desktop) requestAnimationFrame(function () { if (generation === editGeneration) window.scrollTo(0, y); });
       if (update.remindersChanged === true && !CASE.archived) await loadReminders(true);
     } catch (_) {
       // A missed read must never trigger the save retry or overwrite a draft.
